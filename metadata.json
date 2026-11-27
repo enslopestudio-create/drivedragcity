@@ -1,0 +1,6 @@
+{
+  "name": "Drag Drive City",
+  "description": "Open-world Indonesian village and street racing action game by Enslope Studio featuring dynamic weather, 11 main quests, side quests, motorcycle upgrades, offroad trails, drag racing, and melee combat.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
