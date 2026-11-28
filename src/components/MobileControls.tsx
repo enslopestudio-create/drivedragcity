@@ -222,26 +222,32 @@ export const MobileControls: React.FC<MobileControlsProps> = ({
           ? 'Balapan'
           : hud.nearbyFacility === 'CLINIC'
             ? 'Puskesmas'
-            : 'Interaksi';
+            : hud.nearbyFacility === 'HELMET_SHOP'
+              ? 'Toko Helm'
+              : hud.nearbyFacility === 'HOME'
+                ? 'Rumah'
+                : hud.nearbyFacility === 'POLICE'
+                  ? 'Pos Polisi'
+                  : 'Interaksi';
 
   return (
     <div className="fixed inset-0 z-25 pointer-events-none select-none">
       {/* LEFT BOTTOM: Transparent Move Forward/Backward/Steer Analog + Ride Toggle */}
-      <div className="absolute left-3 sm:left-6 bottom-4 sm:bottom-6 flex items-end gap-3 pointer-events-auto">
+      <div className="absolute left-2 sm:left-6 bottom-3 sm:bottom-6 flex items-end gap-2 sm:gap-3 pointer-events-auto">
         <AnalogStick
-          label={hud.isRiding ? 'Maju · Mundur · Belok' : 'Gerak'}
-          size={126}
-          knobSize={50}
+          label={hud.isRiding ? 'Maju · Belok' : 'Gerak'}
+          size={112}
+          knobSize={44}
           transparentLevel="move"
           showDirectionalArrows
           onChange={onMoveAnalog}
         />
 
-        <div className="flex flex-col gap-2 pb-5">
+        <div className="flex flex-col gap-1.5 sm:gap-2 pb-4 sm:pb-5">
           <button
             type="button"
             onClick={onToggleRide}
-            className="min-w-[50px] min-h-[50px] px-3 py-2 rounded-xl bg-slate-950/60 hover:bg-slate-900/80 active:scale-95 border border-white/25 text-slate-100 flex flex-col items-center justify-center gap-0.5 text-[10px] font-bold touch-none cursor-pointer"
+            className="min-w-[46px] min-h-[46px] sm:min-w-[50px] sm:min-h-[50px] px-2.5 sm:px-3 py-1.5 sm:py-2 rounded-xl bg-slate-950/60 hover:bg-slate-900/80 active:scale-95 border border-white/25 text-slate-100 flex flex-col items-center justify-center gap-0.5 text-[10px] font-bold touch-none cursor-pointer"
           >
             <UserCheck className="w-4 h-4 text-amber-400" />
             <span>{hud.isRiding ? 'Turun' : 'Naik'}</span>
@@ -252,7 +258,7 @@ export const MobileControls: React.FC<MobileControlsProps> = ({
               type="button"
               onClick={onHorn}
               aria-label="Klakson"
-              className="min-w-[46px] min-h-[46px] px-2.5 py-2 rounded-xl bg-slate-950/55 hover:bg-slate-900/80 active:scale-95 border border-white/20 text-slate-200 flex flex-col items-center justify-center gap-0.5 text-[10px] font-semibold touch-none cursor-pointer"
+              className="min-w-[44px] min-h-[44px] sm:min-w-[46px] sm:min-h-[46px] px-2 sm:px-2.5 py-1.5 sm:py-2 rounded-xl bg-slate-950/55 hover:bg-slate-900/80 active:scale-95 border border-white/20 text-slate-200 flex flex-col items-center justify-center gap-0.5 text-[10px] font-semibold touch-none cursor-pointer"
             >
               <Megaphone className="w-4 h-4 text-sky-300" />
               <span>Tin</span>
@@ -263,31 +269,32 @@ export const MobileControls: React.FC<MobileControlsProps> = ({
 
       {/* CONTEXTUAL INTERACT BUTTON (pops up when approaching NPC or interactable facility) */}
       {hud.nearbyPrompt && (
-        <div className="absolute left-1/2 -translate-x-1/2 bottom-28 sm:bottom-32 pointer-events-auto">
+        <div className="absolute left-1/2 -translate-x-1/2 bottom-36 sm:bottom-32 pointer-events-auto">
           <button
             type="button"
             onClick={onInteract}
-            className="min-h-[54px] px-6 py-3 rounded-2xl bg-amber-500 hover:bg-amber-400 active:scale-95 border-2 border-amber-200 text-slate-950 font-display font-black text-sm shadow-2xl flex items-center gap-2.5 touch-none cursor-pointer"
+            className="min-h-[50px] sm:min-h-[54px] px-5 sm:px-6 py-2.5 sm:py-3 rounded-2xl bg-amber-500 hover:bg-amber-400 active:scale-95 border-2 border-amber-200 text-slate-950 font-display font-black text-xs sm:text-sm shadow-2xl flex items-center gap-2 touch-none cursor-pointer whitespace-nowrap"
           >
-            <Hand className="w-5 h-5" />
+            <Hand className="w-4 h-4 sm:w-5 sm:h-5" />
             <span>INTERACT · {interactShortLabel}</span>
           </button>
         </div>
       )}
 
-      {/* RIGHT SIDE: Transparent Camera Analog + Riding/Foot Action Buttons */}
-      <div className="absolute right-3 sm:right-6 bottom-4 sm:bottom-6 flex flex-col items-end gap-3 pointer-events-auto">
-        {/* Transparent Camera Orbit Analog */}
-        <div className="pr-1">
-          <AnalogStick
-            label="Kamera"
-            size={96}
-            knobSize={38}
-            transparentLevel="camera"
-            icon={<Camera className="w-4 h-4 text-white/85" />}
-            onChange={onCameraAnalog}
-          />
-        </div>
+      {/* RIGHT SIDE: Camera Analog (only while riding; on-foot uses GTA auto-follow 360 camera) + Action Buttons */}
+      <div className="absolute right-2 sm:right-6 bottom-3 sm:bottom-6 flex flex-col items-end gap-2 sm:gap-3 pointer-events-auto">
+        {hud.isRiding && (
+          <div className="pr-1">
+            <AnalogStick
+              label="Kamera"
+              size={86}
+              knobSize={34}
+              transparentLevel="camera"
+              icon={<Camera className="w-4 h-4 text-white/85" />}
+              onChange={onCameraAnalog}
+            />
+          </div>
+        )}
 
         {hud.isRiding ? (
           <div className="flex items-end gap-2 sm:gap-2.5">

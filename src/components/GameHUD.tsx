@@ -19,6 +19,10 @@ import {
   ArrowUp,
   Gift,
   Maximize2,
+  ShieldAlert,
+  Activity,
+  Smartphone,
+  Monitor,
 } from 'lucide-react';
 import { MOTOR_ACHIEVEMENTS } from '../game/data/achievements';
 import { formatRupiah } from '../game/data/bikes';
@@ -31,6 +35,7 @@ interface GameHUDProps {
   settings: GameSettings;
   focusedKind: 'MAIN' | 'SIDE';
   onSwitchFocusKind: (kind: 'MAIN' | 'SIDE') => void;
+  onToggleTouchControls: () => void;
   onToggleMute: () => void;
   onPause: () => void;
   onOpenQuestLog: () => void;
@@ -65,6 +70,7 @@ export const GameHUD: React.FC<GameHUDProps> = ({
   settings,
   focusedKind,
   onSwitchFocusKind,
+  onToggleTouchControls,
   onToggleMute,
   onPause,
   onOpenQuestLog,
@@ -78,6 +84,7 @@ export const GameHUD: React.FC<GameHUDProps> = ({
   onCycleCamera,
 }) => {
   const hpPct = Math.max(0, Math.min(100, Math.round((hud.hp / hud.maxHp) * 100)));
+  const staminaPct = Math.max(0, Math.min(100, Math.round((hud.stamina / hud.maxStamina) * 100)));
   const unlockedAch = MOTOR_ACHIEVEMENTS.filter((a) => a.evaluate(save).unlocked).length;
   const claimableAch = MOTOR_ACHIEVEMENTS.filter(
     (a) => a.evaluate(save).unlocked && !save.claimedAchievements.includes(a.id)
@@ -87,8 +94,8 @@ export const GameHUD: React.FC<GameHUDProps> = ({
     <div className="fixed inset-0 z-20 pointer-events-none flex flex-col justify-between p-2.5 sm:p-4">
       {/* TOP ROW */}
       <div className="flex items-start justify-between gap-2 sm:gap-4">
-        {/* TOP-LEFT: Darah, Duit, Poin Balap, Cuaca & Lokasi */}
-        <div className="bg-slate-950/88 border border-slate-800 rounded-xl px-3 py-2 sm:px-4 sm:py-3 shadow-lg w-[185px] sm:w-auto sm:max-w-xs space-y-1.5 sm:space-y-2 pointer-events-auto">
+        {/* TOP-LEFT: Darah, Stamina, Polisi, Duit, Poin Balap, Cuaca & Lokasi */}
+        <div className="bg-slate-950/88 border border-slate-800 rounded-xl px-3 py-2 sm:px-4 sm:py-3 shadow-lg w-[195px] sm:w-auto sm:min-w-[235px] sm:max-w-xs space-y-1.5 sm:space-y-2 pointer-events-auto">
           <div className="flex items-center justify-between gap-2">
             <div className="flex items-center gap-1.5 text-[11px] sm:text-xs font-semibold text-rose-300">
               <Heart className="w-3.5 h-3.5 fill-rose-500 text-rose-500" />
@@ -106,6 +113,47 @@ export const GameHUD: React.FC<GameHUDProps> = ({
               style={{ width: `${hpPct}%` }}
             />
           </div>
+
+          {/* Stamina Bar */}
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-1.5 text-[11px] sm:text-xs font-semibold text-amber-300">
+              <Activity className="w-3.5 h-3.5 text-amber-400" />
+              <span>Stamina</span>
+            </div>
+            <span className="font-mono-num text-[11px] sm:text-xs font-bold text-slate-100">
+              {hud.stamina}/{hud.maxStamina}
+            </span>
+          </div>
+          <div className="w-full h-1.5 rounded-full bg-slate-800 overflow-hidden">
+            <div
+              className={`h-full transition-all duration-150 ${
+                staminaPct > 30 ? 'bg-amber-400' : 'bg-rose-500'
+              }`}
+              style={{ width: `${staminaPct}%` }}
+            />
+          </div>
+          {hud.stamina <= 0 && (
+            <div className="text-[10px] font-bold text-rose-400">
+              Stamina habis! Darah berkurang!
+            </div>
+          )}
+
+          {hud.policeAlert > 10 && (
+            <div className="pt-0.5 space-y-1">
+              <div className="flex items-center justify-between text-[10px] font-bold text-blue-300">
+                <span className="inline-flex items-center gap-1">
+                  <ShieldAlert className="w-3 h-3 text-rose-400" /> Razia Polisi
+                </span>
+                <span className="font-mono-num">{hud.policeAlert}%</span>
+              </div>
+              <div className="w-full h-1.5 rounded-full bg-slate-800 overflow-hidden">
+                <div
+                  className="h-full bg-gradient-to-r from-blue-500 to-rose-500 transition-all duration-100"
+                  style={{ width: `${hud.policeAlert}%` }}
+                />
+              </div>
+            </div>
+          )}
 
           <div className="flex items-center justify-between gap-2 pt-0.5 text-[11px] sm:text-xs">
             <span className="font-mono-num font-bold text-amber-400 truncate">
@@ -198,6 +246,29 @@ export const GameHUD: React.FC<GameHUDProps> = ({
             >
               <Gift className="w-3.5 h-3.5 text-emerald-400" />
               <span className="hidden md:inline">Redeem</span>
+            </button>
+
+            <button
+              onClick={onToggleTouchControls}
+              className={`inline-flex items-center gap-1 px-2.5 py-2 rounded-lg border text-[11px] sm:text-xs font-bold cursor-pointer whitespace-nowrap shrink-0 ${
+                settings.showTouchControls
+                  ? 'bg-emerald-500/20 hover:bg-emerald-500/30 border-emerald-400/60 text-emerald-200'
+                  : 'bg-sky-500/20 hover:bg-sky-500/30 border-sky-400/60 text-sky-200'
+              }`}
+              title="Pindah cepat antara kontrol HP (Sentuh) dan PC (Keyboard + Mouse)"
+              aria-label="Ganti Mode HP atau PC"
+            >
+              {settings.showTouchControls ? (
+                <>
+                  <Smartphone className="w-3.5 h-3.5" />
+                  <span>HP</span>
+                </>
+              ) : (
+                <>
+                  <Monitor className="w-3.5 h-3.5" />
+                  <span>PC</span>
+                </>
+              )}
             </button>
 
             <button
@@ -313,9 +384,9 @@ export const GameHUD: React.FC<GameHUDProps> = ({
 
       {/* BOTTOM ROW */}
       {settings.showTouchControls ? (
-        /* MOBILE TOUCH MODE: Centered compact Speedometer strip so Left Move Analog & Right Pedals/Camera Analog never overlap */
-        <div className="flex justify-center pb-1 pointer-events-none">
-          <div className="bg-slate-950/88 border border-slate-800 rounded-xl px-3.5 py-2 shadow-lg min-w-[205px] sm:min-w-[240px]">
+        /* MOBILE TOUCH MODE: Centered compact Speedometer raised safely above narrow-phone bottom thumb controls */
+        <div className="flex justify-center pb-32 sm:pb-1 pointer-events-none">
+          <div className="bg-slate-950/88 border border-slate-800 rounded-xl px-3.5 py-2 shadow-lg min-w-[195px] sm:min-w-[240px]">
             <div className="flex items-center justify-between gap-3">
               <div className="min-w-0">
                 <div className="text-[10px] font-semibold text-slate-400 truncate">
@@ -394,7 +465,7 @@ export const GameHUD: React.FC<GameHUDProps> = ({
             </div>
 
             <div className="hidden md:block text-[11px] text-slate-300 bg-slate-950/75 px-3 py-1.5 rounded-lg border border-slate-800/80">
-              WASD Gerak · Shift NOS · Space {hud.isRiding ? 'Rem' : 'Pukul'} · J Lompat · F Naik/Turun · E Interaksi · C Kamera · H Klakson
+              WASD / Panah Gerak · Geser Mouse Kamera 360° · Shift NOS · Space {hud.isRiding ? 'Rem' : 'Pukul'} · J Lompat · F Naik/Turun · E Interaksi · C Kamera · H Klakson
             </div>
           </div>
 

@@ -14,6 +14,7 @@ import {
   persistSettings,
 } from './game/engine/storage';
 import {
+  FacilityType,
   GameSettings,
   HudSnapshot,
   NpcRuntime,
@@ -34,6 +35,9 @@ import { MobileControls } from './components/MobileControls';
 import { AchievementsModal } from './components/AchievementsModal';
 import { RedeemCodeModal } from './components/RedeemCodeModal';
 import { WorldMapModal } from './components/WorldMapModal';
+import { HelmetShopModal } from './components/HelmetShopModal';
+import { HomeModal } from './components/HomeModal';
+import { PoliceTicketModal } from './components/PoliceTicketModal';
 
 type ActiveOverlay =
   | null
@@ -43,6 +47,10 @@ type ActiveOverlay =
   | 'WARUNG'
   | 'CLINIC'
   | 'RACE'
+  | 'HELMET_SHOP'
+  | 'HOME'
+  | 'POLICE'
+  | 'POLICE_TICKET'
   | 'QUESTLOG'
   | 'ACHIEVEMENTS'
   | 'REDEEM'
@@ -54,10 +62,12 @@ export default function App() {
   const [save, setSave] = useState<SaveState>(() => loadSaveState());
   const [settings, setSettings] = useState<GameSettings>(() => loadSettings());
 
+  const [lobbyCinematic, setLobbyCinematic] = useState(false);
   const [lobbySettingsOpen, setLobbySettingsOpen] = useState(false);
   const [lobbyAchievementsOpen, setLobbyAchievementsOpen] = useState(false);
   const [lobbyRedeemOpen, setLobbyRedeemOpen] = useState(false);
   const [overlay, setOverlay] = useState<ActiveOverlay>(null);
+  const [ticketedBikeId, setTicketedBikeId] = useState<string | undefined>(undefined);
   const [dialogueData, setDialogueData] = useState<{
     npc: NpcRuntime;
     questContext: { quest: QuestDef; step: QuestStep; isMain: boolean } | null;
@@ -87,6 +97,23 @@ export default function App() {
     });
   }, []);
 
+  const handleToggleTouchControls = useCallback(() => {
+    soundEngine.init();
+    soundEngine.playUiClick();
+    setSettings((prev) => {
+      const next = { ...prev, showTouchControls: !prev.showTouchControls };
+      persistSettings(next);
+      engineRef.current?.updateSettings(next);
+      engineRef.current?.showNotification(
+        next.showTouchControls
+          ? 'Mode HP Aktif (Analog & Tombol Sentuh tampil)'
+          : 'Mode PC Aktif (Keyboard WASD & Mouse Kamera)',
+        2.6
+      );
+      return next;
+    });
+  }, []);
+
   const handleResetSave = useCallback(() => {
     const fresh = clearSaveState();
     setSave(fresh);
@@ -98,6 +125,7 @@ export default function App() {
   const handleStartGame = useCallback(() => {
     soundEngine.init();
     soundEngine.playUiClick();
+    setLobbyCinematic(false);
     setScreen('PLAYING');
     setOverlay(null);
   }, []);
@@ -112,8 +140,12 @@ export default function App() {
       onOpenNpcDialogue: (npc, questContext) => {
         setDialogueData({ npc, questContext });
       },
-      onOpenFacility: (type) => {
+      onOpenFacility: (type: FacilityType) => {
         setOverlay(type);
+      },
+      onOpenPoliceTicket: (bikeId: string) => {
+        setTicketedBikeId(bikeId);
+        setOverlay('POLICE_TICKET');
       },
       onTriggerEnding: (latestSave) => {
         setSave(latestSave);
@@ -141,6 +173,10 @@ export default function App() {
     engineRef.current?.setLobbyMode(screen === 'LOBBY');
   }, [screen]);
 
+  useEffect(() => {
+    engineRef.current?.setLobbyCinematic(lobbyCinematic);
+  }, [lobbyCinematic]);
+
   // Pause simulation whenever any modal/overlay is open
   useEffect(() => {
     if (!engineRef.current) return;
@@ -155,7 +191,7 @@ export default function App() {
       if (e.key === 'Escape') {
         if (dialogueData) {
           setDialogueData(null);
-        } else if (overlay && overlay !== 'ENDING') {
+        } else if (overlay && overlay !== 'ENDING' && overlay !== 'POLICE_TICKET') {
           setOverlay(null);
         } else if (!overlay) {
           setOverlay('PAUSED');
@@ -165,6 +201,23 @@ export default function App() {
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [screen, overlay, dialogueData]);
+
+  // Automatically enable touch controls if user plays with touch screen while in PC mode
+  useEffect(() => {
+    if (screen !== 'PLAYING' || settings.showTouchControls) return;
+    const onFirstTouch = () => {
+      setSettings((prev) => {
+        if (prev.showTouchControls) return prev;
+        const next = { ...prev, showTouchControls: true };
+        persistSettings(next);
+        engineRef.current?.updateSettings(next);
+        engineRef.current?.showNotification('Layar sentuh terdeteksi — Kontrol HP aktif!', 2.5);
+        return next;
+      });
+    };
+    window.addEventListener('touchstart', onFirstTouch, { once: true, passive: true });
+    return () => window.removeEventListener('touchstart', onFirstTouch);
+  }, [screen, settings.showTouchControls]);
 
   return (
     <div className="relative w-screen h-screen overflow-hidden bg-slate-950">
@@ -176,6 +229,13 @@ export default function App() {
           <LobbyScreen
             save={save}
             settings={settings}
+            cinematicMode={lobbyCinematic}
+            onToggleCinematic={() => {
+              soundEngine.init();
+              soundEngine.playUiClick();
+              setLobbyCinematic((prev) => !prev);
+            }}
+            onToggleTouchControls={handleToggleTouchControls}
             onStart={handleStartGame}
             onOpenSettings={() => {
               soundEngine.init();
@@ -240,6 +300,7 @@ export default function App() {
                 setFocusedKind(kind);
                 engineRef.current?.setFocusedQuestKind(kind);
               }}
+              onToggleTouchControls={handleToggleTouchControls}
               onToggleMute={handleToggleMute}
               onPause={() => setOverlay('PAUSED')}
               onOpenQuestLog={() => setOverlay('QUESTLOG')}
@@ -254,7 +315,7 @@ export default function App() {
             />
           )}
 
-          {/* Mobile Touch Controls (transparent movement & camera analogs + Gas/Rem/Jump/Interact) */}
+          {/* Mobile Touch Controls (transparent movement analog + riding camera analog + Gas/Rem/Jump/Interact) */}
           {hud && settings.showTouchControls && !overlay && !dialogueData && (
             <MobileControls
               hud={hud}
@@ -286,6 +347,46 @@ export default function App() {
               save={save}
               onSelectBike={(id) => engineRef.current?.selectBike(id)}
               onBuyPart={(partId) => engineRef.current?.buyAndInstallPart(partId) ?? false}
+              onUpdatePlate={(plateText, plateStyle) =>
+                engineRef.current?.updatePlate(plateText, plateStyle)
+              }
+              onSetBikeSticker={(bikeId, sticker) =>
+                engineRef.current?.setBikeSticker(bikeId, sticker)
+              }
+              onClose={() => setOverlay(null)}
+            />
+          )}
+
+          {/* Toko Helm */}
+          {overlay === 'HELMET_SHOP' && (
+            <HelmetShopModal
+              save={save}
+              onBuyOrEquipHelmet={(helmetId) =>
+                engineRef.current?.buyAndEquipHelmet(helmetId) ?? false
+              }
+              onClose={() => setOverlay(null)}
+            />
+          )}
+
+          {/* Rumah Pribadi Kamu */}
+          {overlay === 'HOME' && (
+            <HomeModal
+              save={save}
+              weather={hud?.weather ?? 'CERAH'}
+              onSleep={() => engineRef.current?.sleepAtHome()}
+              onClose={() => setOverlay(null)}
+            />
+          )}
+
+          {/* Polisi Tilang Balap Liar / Pos Polisi */}
+          {(overlay === 'POLICE_TICKET' || overlay === 'POLICE') && (
+            <PoliceTicketModal
+              mode={overlay === 'POLICE_TICKET' ? 'TICKET' : 'IMPOUND'}
+              bikeId={ticketedBikeId}
+              save={save}
+              onPayFine={() => engineRef.current?.payPoliceFine() ?? false}
+              onSurrenderBike={() => engineRef.current?.surrenderBikeToPolice()}
+              onReleaseImpounded={(id) => engineRef.current?.releaseImpoundedBike(id) ?? false}
               onClose={() => setOverlay(null)}
             />
           )}
@@ -389,7 +490,7 @@ export default function App() {
                     onClick={() => setOverlay('MAP')}
                     className="w-full py-3 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-100 font-semibold text-sm cursor-pointer"
                   >
-                    Peta Kota Lengkap (12 Zona)
+                    Peta Kota Lengkap (15 Zona)
                   </button>
                   <button
                     onClick={() => setOverlay('REDEEM')}

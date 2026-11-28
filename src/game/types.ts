@@ -4,7 +4,39 @@ export type BikeCategory = 'MATIC' | 'BEBEK' | 'SPORT' | 'OFFROAD' | 'HYPER';
 
 export type ExhaustType = 'matic' | '2tak' | '4tak' | 'trail' | 'hyper';
 
-export type UpgradeSlot = 'engine' | 'exhaust' | 'ecu' | 'tires' | 'nitro';
+export type UpgradeSlot =
+  | 'engine'
+  | 'exhaust'
+  | 'ecu'
+  | 'tires'
+  | 'nitro'
+  | 'brakes'
+  | 'suspension'
+  | 'gearbox';
+
+export type PlateStyle = 'black' | 'white' | 'yellow' | 'red' | 'gold';
+
+export type FacilityType = 'GARAGE' | 'WARUNG' | 'RACE' | 'CLINIC' | 'HELMET_SHOP' | 'HOME' | 'POLICE';
+
+export interface BikeStickerConfig {
+  dataUrl: string;
+  label: string;
+  placement: 'body' | 'tank' | 'full';
+}
+
+export interface HelmetSpec {
+  id: string;
+  name: string;
+  brand: string;
+  style: 'halfface' | 'fullface' | 'cross' | 'motogp';
+  price: number;
+  color: string;
+  accentColor: string;
+  visorColor: string;
+  staminaRegenBonus: number;
+  damageReduction: number;
+  description: string;
+}
 
 export interface BikeSpec {
   id: string;
@@ -92,7 +124,10 @@ export type ZoneType =
   | 'CLINIC'
   | 'LAKE'
   | 'COAST'
-  | 'CIRCUIT';
+  | 'CIRCUIT'
+  | 'PALM'
+  | 'HOME'
+  | 'HELMET_SHOP';
 
 export interface WorldZone {
   id: string;
@@ -145,7 +180,7 @@ export interface NpcDef {
   hairColor: string;
   isRoamer: boolean;
   roamRadius?: number;
-  actionType?: 'GARAGE' | 'WARUNG' | 'RACE' | 'CLINIC';
+  actionType?: FacilityType;
   dialogues: string[];
 }
 
@@ -198,6 +233,8 @@ export interface RaceDef {
   recommendedCategory?: BikeCategory;
 }
 
+export type GraphicsQuality = 'BALANCED' | 'HD' | 'ULTRA';
+
 export interface GameSettings {
   masterVolume: number;
   engineVolume: number;
@@ -206,6 +243,7 @@ export interface GameSettings {
   autoWeather: boolean;
   manualWeather: WeatherType;
   particleDensity: 'LOW' | 'HIGH';
+  graphicsQuality: GraphicsQuality;
   showTouchControls: boolean;
 }
 
@@ -214,8 +252,16 @@ export interface SaveState {
   racePoints: number;
   hp: number;
   maxHp: number;
+  stamina: number;
+  maxStamina: number;
   ownedBikeIds: string[];
+  impoundedBikeIds: string[];
   activeBikeId: string;
+  ownedHelmetIds: string[];
+  activeHelmetId: string;
+  plateText: string;
+  plateStyle: PlateStyle;
+  bikeStickers: Record<string, BikeStickerConfig>;
   bikeUpgrades: BikeUpgradesMap;
   completedMainQuests: string[];
   completedSideQuests: string[];
@@ -236,6 +282,9 @@ export interface HudSnapshot {
   racePoints: number;
   hp: number;
   maxHp: number;
+  stamina: number;
+  maxStamina: number;
+  policeAlert: number;
   speedKmh: number;
   nitro: number;
   isRiding: boolean;
@@ -244,6 +293,7 @@ export interface HudSnapshot {
   weather: WeatherType;
   zoneName: string;
   activeBike: BikeSpec;
+  activeHelmet: HelmetSpec;
   computedStats: {
     topSpeed: number;
     accel: number;
@@ -253,7 +303,7 @@ export interface HudSnapshot {
   };
   nearbyNpc: NpcRuntime | null;
   nearbyPrompt: string | null;
-  nearbyFacility: 'GARAGE' | 'WARUNG' | 'RACE' | 'CLINIC' | null;
+  nearbyFacility: FacilityType | null;
   activeClueTitle: string;
   activeClueText: string;
   activeClueDistance: number;

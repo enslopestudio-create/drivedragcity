@@ -156,13 +156,43 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             )}
           </section>
 
-          {/* Particle Density */}
+          {/* Graphics Quality */}
           <section className="space-y-3 pt-4 border-t border-slate-800">
-            <div className="flex items-center justify-between">
-              <div className="flex items-center gap-2 text-sm font-semibold text-emerald-400">
-                <Sparkles className="w-4 h-4" />
-                <span>Efek Partikel &amp; Debu</span>
+            <div className="flex items-center justify-between gap-3">
+              <div>
+                <div className="flex items-center gap-2 text-sm font-semibold text-emerald-400">
+                  <Sparkles className="w-4 h-4" />
+                  <span>Kualitas Grafik 3D &amp; Realisme</span>
+                </div>
+                <p className="text-xs text-slate-400 mt-0.5">
+                  Ultra HD mengaktifkan bayangan 2K, efek Bloom cahaya, MSAA &amp; refleksi aspal basah.
+                </p>
               </div>
+              <div className="flex items-center gap-1 p-1 bg-slate-800 rounded-lg shrink-0">
+                {(
+                  [
+                    { id: 'BALANCED', label: 'Standar' },
+                    { id: 'HD', label: 'HD' },
+                    { id: 'ULTRA', label: 'Ultra HD' },
+                  ] as const
+                ).map((opt) => (
+                  <button
+                    key={opt.id}
+                    onClick={() => onUpdate({ ...settings, graphicsQuality: opt.id })}
+                    className={`px-2.5 py-1 rounded-md text-xs font-medium transition-colors cursor-pointer ${
+                      settings.graphicsQuality === opt.id
+                        ? 'bg-emerald-500 text-slate-950 font-bold'
+                        : 'text-slate-300 hover:text-white'
+                    }`}
+                  >
+                    {opt.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <div className="flex items-center justify-between pt-1">
+              <span className="text-xs text-slate-300">Kepadatan Partikel &amp; Debu</span>
               <div className="flex items-center gap-1 p-1 bg-slate-800 rounded-lg">
                 <button
                   onClick={() => onUpdate({ ...settings, particleDensity: 'LOW' })}
@@ -184,16 +214,16 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             </div>
           </section>
 
-          {/* Mobile Touch Controls */}
+          {/* Dual HP + PC Control Mode */}
           <section className="space-y-2 pt-4 border-t border-slate-800">
             <div className="flex items-center justify-between gap-3">
               <div>
                 <div className="flex items-center gap-2 text-sm font-semibold text-amber-400">
                   <Gamepad2 className="w-4 h-4" />
-                  <span>Kontrol Mobile (Analog &amp; Tombol Sentuh)</span>
+                  <span>Mode Kontrol: HP (Sentuh) / PC (Keyboard)</span>
                 </div>
                 <p className="text-xs text-slate-400 mt-0.5">
-                  Tampilkan analog maju/mundur, analog kamera transparan, tombol Gas, Rem, Jump, dan Interact.
+                  Keyboard &amp; Mouse PC selalu aktif kapan saja. Pilih &quot;Mode HP&quot; untuk menampilkan analog &amp; tombol sentuh di layar, atau &quot;Mode PC&quot; untuk layar bersih.
                 </p>
               </div>
               <div className="flex items-center gap-1 p-1 bg-slate-800 rounded-lg shrink-0">
@@ -203,7 +233,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     settings.showTouchControls ? 'bg-amber-500 text-slate-950' : 'text-slate-300 hover:text-white'
                   }`}
                 >
-                  Aktif
+                  Mode HP
                 </button>
                 <button
                   onClick={() => onUpdate({ ...settings, showTouchControls: false })}
@@ -211,7 +241,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     !settings.showTouchControls ? 'bg-amber-500 text-slate-950' : 'text-slate-300 hover:text-white'
                   }`}
                 >
-                  Nonaktif
+                  Mode PC
                 </button>
               </div>
             </div>

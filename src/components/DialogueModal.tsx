@@ -1,12 +1,12 @@
 import React from 'react';
-import { MessageSquare, ArrowRight, Wrench, Coffee, Flag, HeartPulse } from 'lucide-react';
-import { NpcRuntime, QuestDef, QuestStep } from '../game/types';
+import { MessageSquare, ArrowRight, Wrench, Coffee, Flag, HeartPulse, HardHat, Home, ShieldAlert } from 'lucide-react';
+import { FacilityType, NpcRuntime, QuestDef, QuestStep } from '../game/types';
 
 interface DialogueModalProps {
   npc: NpcRuntime;
   questContext: { quest: QuestDef; step: QuestStep; isMain: boolean } | null;
   onAdvanceQuest: (kind: 'MAIN' | 'SIDE') => void;
-  onOpenFacility: (type: 'GARAGE' | 'WARUNG' | 'RACE' | 'CLINIC') => void;
+  onOpenFacility: (type: FacilityType) => void;
   onClose: () => void;
 }
 
@@ -72,14 +72,23 @@ export const DialogueModal: React.FC<DialogueModalProps> = ({
                 {npc.actionType === 'WARUNG' && <Coffee className="w-4 h-4" />}
                 {npc.actionType === 'RACE' && <Flag className="w-4 h-4" />}
                 {npc.actionType === 'CLINIC' && <HeartPulse className="w-4 h-4" />}
+                {npc.actionType === 'HELMET_SHOP' && <HardHat className="w-4 h-4" />}
+                {npc.actionType === 'HOME' && <Home className="w-4 h-4" />}
+                {npc.actionType === 'POLICE' && <ShieldAlert className="w-4 h-4" />}
                 <span>
                   {npc.actionType === 'GARAGE'
                     ? 'Buka Bengkel Modifikasi'
                     : npc.actionType === 'WARUNG'
-                    ? 'Beli Makanan / Isi Darah'
-                    : npc.actionType === 'RACE'
-                    ? 'Daftar Balapan'
-                    : 'Pulihkan Kesehatan'}
+                      ? 'Beli Makanan / Isi Stamina'
+                      : npc.actionType === 'RACE'
+                        ? 'Daftar Balapan'
+                        : npc.actionType === 'HELMET_SHOP'
+                          ? 'Buka Toko Helm'
+                          : npc.actionType === 'HOME'
+                            ? 'Masuk Rumah'
+                            : npc.actionType === 'POLICE'
+                              ? 'Cek Pos Polisi / Tebus Motor'
+                              : 'Pulihkan Kesehatan'}
                 </span>
               </button>
             )}

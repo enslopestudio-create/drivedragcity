@@ -23,6 +23,10 @@ const LANDMARKS = [
   { id: 'lm_coast', label: 'Dermaga & Mercusuar', x: 4060, y: 240, icon: 'pin', color: 'bg-orange-400' },
   { id: 'lm_circuit_east', label: 'Sirkuit Aspal Timur', x: 3840, y: 1120, icon: 'race', color: 'bg-rose-500' },
   { id: 'lm_lake', label: 'Taman Kota & Danau Asri', x: 2300, y: 2620, icon: 'pin', color: 'bg-cyan-400' },
+  { id: 'lm_home', label: 'Rumah Pribadi Kamu', x: 1540, y: 1850, icon: 'pin', color: 'bg-emerald-400' },
+  { id: 'lm_helmet', label: 'Toko Helm Racing Studio', x: 2460, y: 1850, icon: 'shop', color: 'bg-orange-500' },
+  { id: 'lm_police', label: 'Pos Polisi Lalu Lintas', x: 1550, y: 1200, icon: 'pin', color: 'bg-blue-500' },
+  { id: 'lm_sawit', label: 'Kebun Sawit Raya (Offroad)', x: 860, y: 2940, icon: 'race', color: 'bg-lime-400' },
 ];
 
 export const WorldMapModal: React.FC<WorldMapModalProps> = ({
@@ -64,7 +68,7 @@ export const WorldMapModal: React.FC<WorldMapModalProps> = ({
                 Peta Kota Drag Drive City
               </h2>
               <p className="text-xs text-slate-400">
-                12 Zona Terbuka · Termasuk area baru Dermaga Pantai Timur, Sirkuit Aspal Timur, &amp; Danau Asri
+                15 Zona Terbuka · Kebun Sawit, Rumah Pribadi, Toko Helm, Pos Polisi, Dermaga Pantai, &amp; Sirkuit Timur
               </p>
             </div>
           </div>
@@ -250,7 +254,12 @@ export const WorldMapModal: React.FC<WorldMapModalProps> = ({
                   Math.hypot(z.x + z.w / 2 - playerPos.x, z.y + z.h / 2 - playerPos.y) / 10
                 );
                 const isNew =
-                  z.id === 'zone_coast' || z.id === 'zone_circuit' || z.id === 'zone_lake';
+                  z.id === 'zone_coast' ||
+                  z.id === 'zone_circuit' ||
+                  z.id === 'zone_lake' ||
+                  z.id === 'zone_sawit' ||
+                  z.id === 'zone_home' ||
+                  z.id === 'zone_helmet';
                 return (
                   <button
                     key={z.id}

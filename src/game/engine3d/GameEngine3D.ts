@@ -1,13 +1,19 @@
 import * as THREE from 'three';
 import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
+import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
+import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
+import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
+import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
 import { soundEngine } from '../audio/soundEngine';
 import { computeBikeStats, formatRupiah, getBikeById, getPartById } from '../data/bikes';
+import { getHelmetById } from '../data/helmets';
 import { findRedeemCode } from '../data/redeemCodes';
 import { getQuestById, MAIN_QUESTS, SIDE_QUESTS } from '../data/quests';
 import {
   BUILDINGS,
   MUD_PATCHES,
   NPCS,
+  PALM_TREES,
   RACES,
   ROADS,
   STREET_LAMPS,
@@ -17,10 +23,13 @@ import {
   ZONES,
 } from '../data/world';
 import {
+  BikeStickerConfig,
   EnemyRuntime,
+  FacilityType,
   GameSettings,
   HudSnapshot,
   NpcRuntime,
+  PlateStyle,
   QuestDef,
   QuestStep,
   RaceDef,
@@ -31,15 +40,22 @@ import { persistSaveState } from '../engine/storage';
 import {
   BikeRig3D,
   CharacterRig3D,
+  PoliceBikeRig3D,
   createBuilding3D,
   createCharacter3D,
   createMotorcycle3D,
+  createOilPalm3D,
+  createPolicePatrolBike3D,
   createTree3D,
+  createVillageProp3D,
 } from './models3d';
 import {
   createContactShadowTexture,
+  createGrassNormalMap,
   createGrassTexture,
+  createRoadNormalMap,
   createRoadTexture,
+  createWaterNormalMap,
 } from './textures';
 
 export interface EngineCallbacks3D {
@@ -48,18 +64,21 @@ export interface EngineCallbacks3D {
     npc: NpcRuntime,
     questContext: { quest: QuestDef; step: QuestStep; isMain: boolean } | null
   ) => void;
-  onOpenFacility: (type: 'GARAGE' | 'WARUNG' | 'RACE' | 'CLINIC') => void;
+  onOpenFacility: (type: FacilityType) => void;
+  onOpenPoliceTicket: (bikeId: string) => void;
   onTriggerEnding: (save: SaveState) => void;
   onSaveChanged: (save: SaveState) => void;
 }
 
-const SCALE = 0.1; // 10 world px = 1 meter (360m x 280m playable town)
+const SCALE = 0.1; // 10 world px = 1 meter
 const WEATHER_ORDER: WeatherType[] = ['CERAH', 'SENJA', 'MALAM', 'MENDUNG', 'HUJAN'];
+const POLICE_FINE_AMOUNT = 190000;
 
 // Module-scope reusable math helpers (zero GC inside tick)
 const _camTargetPos = new THREE.Vector3();
 const _camLookAt = new THREE.Vector3();
 const _skyColor = new THREE.Color();
+const _skyTopColor = new THREE.Color();
 const _fogColor = new THREE.Color();
 const _sunColor = new THREE.Color();
 
@@ -112,15 +131,35 @@ export class GameEngine3D {
   private lastTime = 0;
   private paused = false;
   private lobbyMode = true;
+  private lobbyCinematic = false;
+  private lobbyCinematicTimer = 0;
   private lobbyOrbitAngle = 0.5;
   private hudTimer = 0;
   private cameraMode: 0 | 1 | 2 = 0; // 0: Chase, 1: Wide, 2: High
 
-  // Lights
+  // Lights, Post-Processing & Sky Dome
   private hemiLight!: THREE.HemisphereLight;
   private sunLight!: THREE.DirectionalLight;
+  private fillLight!: THREE.DirectionalLight;
   private bikeSpotLight!: THREE.SpotLight;
+  private skyDomeMat!: THREE.ShaderMaterial;
+  private skyDomeMesh!: THREE.Mesh;
+  private waterNormalTex!: THREE.DataTexture;
+  private composer: EffectComposer | null = null;
+  private bloomPass: UnrealBloomPass | null = null;
+  private sunOffset = new THREE.Vector3(38, 66, 28);
+  private roadMaterials: { mat: THREE.MeshStandardMaterial; baseRoughness: number }[] = [];
+  private buildingWallMats: THREE.MeshStandardMaterial[] = [];
   private lampBulbs: THREE.Mesh[] = [];
+  private lampHalos: THREE.Mesh[] = [];
+  private lampCones: THREE.Mesh[] = [];
+  private wargaLampMats: THREE.MeshStandardMaterial[] = [];
+  private wargaLampHalos: THREE.Mesh[] = [];
+  private lightAnchors: { x: number; y: number; z: number; maxIntensity: number }[] = [];
+  private dynamicPointLights: THREE.PointLight[] = [];
+  private closestLightIndices: number[] = [];
+  private closestLightDists: number[] = [];
+  private lampGlowFactor = 0;
 
   // Input state
   private heldKeys = new Set<string>();
@@ -129,7 +168,14 @@ export class GameEngine3D {
   private cameraAnalog = { x: 0, y: 0 };
   private camYawOffset = 0;
   private camPitchOffset = 0;
+  private camZoomOffset = 0;
+  private mouseOrbitActive = false;
+  private orbitPointerId: number | null = null;
+  private lastMousePos = { x: 0, y: 0 };
   private touchActions = { gas: false, brake: false, nos: false };
+  private policeAlert = 0;
+  private policeTicketCooldown = 0;
+  private staminaDrainWarnTimer = 0;
 
   // Player state (2D simulation coordinates mapped into 3D)
   private player = {
@@ -164,7 +210,7 @@ export class GameEngine3D {
   private playerBikeRig!: BikeRig3D;
   private parkedBikeRig!: BikeRig3D;
   private playerWalkerRig!: CharacterRig3D;
-  private builtBikeId = '';
+  private bikeMeshSignature = '';
 
   private npcs: NpcRuntime[] = [];
   private npcRigs: Map<string, CharacterRig3D> = new Map();
@@ -185,6 +231,16 @@ export class GameEngine3D {
     speed: number;
     rig: BikeRig3D;
   }[] = [];
+
+  private policePatrol!: {
+    x: number;
+    y: number;
+    angle: number;
+    dir: 1 | -1;
+    minX: number;
+    maxX: number;
+    rig: PoliceBikeRig3D;
+  };
 
   private rivalBikeRig: BikeRig3D | null = null;
 
@@ -257,7 +313,8 @@ export class GameEngine3D {
     this.renderer.outputColorSpace = THREE.SRGBColorSpace;
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
     this.renderer.toneMappingExposure = 1.08;
-    this.renderer.setPixelRatio(this.isSoftwareGl ? 1 : Math.min(window.devicePixelRatio, 2));
+    const dprCap = this.settings.graphicsQuality === 'BALANCED' ? 1.5 : 2.0;
+    this.renderer.setPixelRatio(this.isSoftwareGl ? 1 : Math.min(window.devicePixelRatio, dprCap));
     this.renderer.setSize(container.clientWidth || window.innerWidth, container.clientHeight || window.innerHeight);
     this.renderer.shadowMap.enabled = !this.isSoftwareGl;
     this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
@@ -266,18 +323,19 @@ export class GameEngine3D {
     this.renderer.domElement.style.display = 'block';
     this.renderer.domElement.style.width = '100%';
     this.renderer.domElement.style.height = '100%';
+    this.renderer.domElement.style.touchAction = 'none';
     container.appendChild(this.renderer.domElement);
 
     this.scene = new THREE.Scene();
     this.scene.background = new THREE.Color(0x7dd3fc);
-    this.scene.fog = new THREE.FogExp2(0x7dd3fc, 0.0052);
+    this.scene.fog = new THREE.FogExp2(0x7dd3fc, 0.0046);
 
     const aspect = (container.clientWidth || window.innerWidth) / (container.clientHeight || window.innerHeight);
-    this.camera = new THREE.PerspectiveCamera(62, aspect, 0.25, 420);
+    this.camera = new THREE.PerspectiveCamera(62, aspect, 0.25, 450);
 
-    // Studio Environment Map (PMREM + RoomEnvironment)
+    // Studio Environment Map (PMREM + RoomEnvironment) for crisp metallic/clearcoat reflections
     const pmrem = new THREE.PMREMGenerator(this.renderer);
-    this.scene.environment = pmrem.fromScene(new RoomEnvironment(), 0.04).texture;
+    this.scene.environment = pmrem.fromScene(new RoomEnvironment(), 0.035).texture;
     pmrem.dispose();
 
     this.contactShadowTex = createContactShadowTexture();
@@ -288,6 +346,7 @@ export class GameEngine3D {
     this.initNpcsAndTraffic3D();
     this.buildMarkersAndRain3D();
     this.syncQuestEnemiesAndCheckpoints();
+    this.rebuildPostProcessing();
     this.bindEvents();
 
     if (!this.isSoftwareGl) {
@@ -295,36 +354,197 @@ export class GameEngine3D {
     }
   }
 
+  private rebuildPostProcessing() {
+    if (this.composer) {
+      this.composer.dispose();
+      this.composer = null;
+      this.bloomPass = null;
+    }
+
+    const w = this.container.clientWidth || window.innerWidth;
+    const h = this.container.clientHeight || window.innerHeight;
+    const dprCap = this.settings.graphicsQuality === 'BALANCED' ? 1.5 : 2.0;
+    const pr = this.isSoftwareGl ? 1 : Math.min(window.devicePixelRatio, dprCap);
+    this.renderer.setPixelRatio(pr);
+    this.renderer.setSize(w, h);
+
+    if (this.sunLight && !this.isSoftwareGl) {
+      const sSize = this.settings.graphicsQuality === 'BALANCED' ? 1024 : 2048;
+      if (this.sunLight.shadow.mapSize.width !== sSize) {
+        this.sunLight.shadow.mapSize.set(sSize, sSize);
+        this.sunLight.shadow.map?.dispose();
+        this.sunLight.shadow.map = null;
+      }
+    }
+
+    if (this.isSoftwareGl || this.settings.graphicsQuality === 'BALANCED') {
+      return;
+    }
+
+    const target = new THREE.WebGLRenderTarget(Math.max(1, Math.floor(w * pr)), Math.max(1, Math.floor(h * pr)), {
+      type: THREE.HalfFloatType,
+      samples: this.settings.graphicsQuality === 'ULTRA' ? 4 : 0,
+    });
+    const composer = new EffectComposer(this.renderer, target);
+    composer.setPixelRatio(pr);
+    composer.setSize(w, h);
+    composer.addPass(new RenderPass(this.scene, this.camera));
+
+    const bloom = new UnrealBloomPass(
+      new THREE.Vector2(w, h),
+      this.settings.graphicsQuality === 'ULTRA' ? 0.3 : 0.22,
+      0.48,
+      0.86
+    );
+    composer.addPass(bloom);
+    composer.addPass(new OutputPass());
+
+    this.composer = composer;
+    this.bloomPass = bloom;
+  }
+
   private setupLighting() {
-    this.hemiLight = new THREE.HemisphereLight(0xbae6fd, 0x4d7c0f, 0.75);
+    this.hemiLight = new THREE.HemisphereLight(0xbae6fd, 0x3f6212, 0.82);
     this.scene.add(this.hemiLight);
 
-    this.sunLight = new THREE.DirectionalLight(0xfffbeb, 1.85);
-    this.sunLight.position.set(45, 72, 35);
+    this.sunLight = new THREE.DirectionalLight(0xfffbeb, 1.95);
+    this.sunLight.position.copy(this.sunOffset);
     this.sunLight.castShadow = !this.isSoftwareGl;
-    this.sunLight.shadow.mapSize.set(1024, 1024);
+    const sSize = this.settings.graphicsQuality === 'BALANCED' ? 1024 : 2048;
+    this.sunLight.shadow.mapSize.set(sSize, sSize);
     this.sunLight.shadow.camera.near = 5;
-    this.sunLight.shadow.camera.far = 180;
-    const d = 55;
+    this.sunLight.shadow.camera.far = 200;
+    const d = 62;
     this.sunLight.shadow.camera.left = -d;
     this.sunLight.shadow.camera.right = d;
     this.sunLight.shadow.camera.top = d;
     this.sunLight.shadow.camera.bottom = -d;
-    this.sunLight.shadow.bias = -0.0005;
+    this.sunLight.shadow.bias = -0.0004;
     this.sunLight.shadow.normalBias = 0.02;
+    this.sunLight.shadow.radius = 2.5;
     this.scene.add(this.sunLight);
     this.scene.add(this.sunLight.target);
 
+    // Cool sky fill / rim directional light for realistic depth contrast
+    this.fillLight = new THREE.DirectionalLight(0x93c5fd, 0.42);
+    this.fillLight.position.set(-45, 32, -38);
+    this.scene.add(this.fillLight);
+
     // Player Headlight SpotLight
-    this.bikeSpotLight = new THREE.SpotLight(0xfef08a, 0, 38, Math.PI / 5, 0.45, 1.4);
+    this.bikeSpotLight = new THREE.SpotLight(0xfef3c7, 0, 44, Math.PI / 4.8, 0.52, 1.35);
     this.scene.add(this.bikeSpotLight);
     this.scene.add(this.bikeSpotLight.target);
+
+    // Reusable pool of 8 real PointLights attached dynamically to nearest street lamps & warga houses at night
+    for (let i = 0; i < 8; i++) {
+      const pt = new THREE.PointLight(0xfde68a, 0, 26, 1.55);
+      this.scene.add(pt);
+      this.dynamicPointLights.push(pt);
+      this.closestLightIndices.push(-1);
+      this.closestLightDists.push(Infinity);
+    }
+
+    // Realistic Atmospheric Sky Dome with Sun Disc, Clouds & Night Stars
+    this.skyDomeMat = new THREE.ShaderMaterial({
+      side: THREE.BackSide,
+      depthWrite: false,
+      uniforms: {
+        uTopColor: { value: new THREE.Color(0x0284c7) },
+        uHorizonColor: { value: new THREE.Color(0xbae6fd) },
+        uCloudColor: { value: new THREE.Color(0xffffff) },
+        uSunColor: { value: new THREE.Color(0xfffbeb) },
+        uSunDir: { value: new THREE.Vector3(0.45, 0.65, 0.35).normalize() },
+        uCloudCover: { value: 0.45 },
+        uStarStrength: { value: 0.0 },
+        uTime: { value: 0.0 },
+      },
+      vertexShader: `
+        varying vec3 vDir;
+        void main() {
+          vDir = normalize(position);
+          gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+        }
+      `,
+      fragmentShader: `
+        uniform vec3 uTopColor;
+        uniform vec3 uHorizonColor;
+        uniform vec3 uCloudColor;
+        uniform vec3 uSunColor;
+        uniform vec3 uSunDir;
+        uniform float uCloudCover;
+        uniform float uStarStrength;
+        uniform float uTime;
+        varying vec3 vDir;
+
+        float hash(vec2 p) {
+          return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453123);
+        }
+
+        float noise(vec2 p) {
+          vec2 i = floor(p);
+          vec2 f = fract(p);
+          f = f * f * (3.0 - 2.0 * f);
+          float a = hash(i);
+          float b = hash(i + vec2(1.0, 0.0));
+          float c = hash(i + vec2(0.0, 1.0));
+          float d = hash(i + vec2(1.0, 1.0));
+          return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
+        }
+
+        float fbm(vec2 p) {
+          float v = 0.0;
+          float a = 0.5;
+          for (int i = 0; i < 4; i++) {
+            v += a * noise(p);
+            p *= 2.04;
+            a *= 0.5;
+          }
+          return v;
+        }
+
+        void main() {
+          vec3 dir = normalize(vDir);
+          float h = clamp(dir.y * 1.45, 0.0, 1.0);
+          vec3 col = mix(uHorizonColor, uTopColor, pow(h, 0.62));
+
+          // Sun / Moon Glow & Disc
+          float sunDot = max(dot(dir, normalize(uSunDir)), 0.0);
+          col += uSunColor * pow(sunDot, 10.0) * 0.35;
+          col += uSunColor * smoothstep(0.9965, 0.9992, sunDot) * 1.65;
+
+          // Twinkling stars at night
+          if (uStarStrength > 0.01 && dir.y > 0.06) {
+            vec2 starUv = dir.xz / (dir.y + 0.35) * 38.0;
+            float s = hash(floor(starUv));
+            float distCell = length(fract(starUv) - 0.5);
+            float star = step(0.985, s) * smoothstep(0.24, 0.02, distCell);
+            col += vec3(0.9, 0.95, 1.0) * star * uStarStrength * smoothstep(0.06, 0.35, dir.y);
+          }
+
+          // Volumetric-look layered clouds above horizon
+          if (dir.y > 0.02) {
+            vec2 cloudUv = dir.xz / (dir.y + 0.22) * 1.45 + vec2(uTime * 0.018, uTime * 0.008);
+            float c = fbm(cloudUv);
+            float cloudMask = smoothstep(0.54 - uCloudCover * 0.32, 0.82 - uCloudCover * 0.18, c);
+            cloudMask *= smoothstep(0.02, 0.22, dir.y);
+            vec3 shadedCloud = mix(uCloudColor * 0.82, uCloudColor * 1.08, smoothstep(0.3, 0.85, c) + pow(sunDot, 4.0) * 0.25);
+            col = mix(col, shadedCloud, cloudMask * 0.78);
+          }
+
+          gl_FragColor = vec4(col, 1.0);
+        }
+      `,
+    });
+    this.skyDomeMesh = new THREE.Mesh(new THREE.SphereGeometry(410, 24, 16), this.skyDomeMat);
+    this.skyDomeMesh.frustumCulled = false;
+    this.scene.add(this.skyDomeMesh);
   }
 
   private buildWorld3D() {
-    // Expansive Countryside Ground extending well beyond playable zone
+    // Expansive Countryside Ground with HD Grass Diffuse + Normal Map
     const grassTex = createGrassTexture(this.maxAnisotropy);
-    const groundGeo = new THREE.PlaneGeometry(760, 760, 64, 64);
+    const grassNormal = createGrassNormalMap(this.maxAnisotropy);
+    const groundGeo = new THREE.PlaneGeometry(780, 780, 72, 72);
     groundGeo.rotateX(-Math.PI / 2);
 
     // Subtle elevation on offroad hills
@@ -340,38 +560,51 @@ export class GameEngine3D {
 
     const ground = new THREE.Mesh(
       groundGeo,
-      new THREE.MeshStandardMaterial({ map: grassTex, roughness: 0.92, metalness: 0.02 })
+      new THREE.MeshStandardMaterial({
+        map: grassTex,
+        normalMap: grassNormal,
+        normalScale: new THREE.Vector2(0.85, 0.85),
+        roughness: 0.9,
+        metalness: 0.02,
+      })
     );
     ground.receiveShadow = true;
     this.scene.add(ground);
 
-    // North Coastal Ocean & Sandy Beach
-    const ocean = new THREE.Mesh(
-      new THREE.PlaneGeometry(800, 220),
-      new THREE.MeshStandardMaterial({ color: 0x0284c7, roughness: 0.18, metalness: 0.35 })
-    );
+    // Animated HD Ocean Water & Sandy Beach
+    this.waterNormalTex = createWaterNormalMap(this.maxAnisotropy);
+    const waterMat = new THREE.MeshPhysicalMaterial({
+      color: 0x0369a1,
+      normalMap: this.waterNormalTex,
+      normalScale: new THREE.Vector2(0.65, 0.65),
+      roughness: 0.09,
+      metalness: 0.42,
+      clearcoat: 1.0,
+      clearcoatRoughness: 0.08,
+      envMapIntensity: 1.45,
+    });
+    const ocean = new THREE.Mesh(new THREE.PlaneGeometry(820, 230), waterMat);
     ocean.rotation.x = -Math.PI / 2;
     ocean.position.set(0, -0.08, to3DZ(-900));
     this.scene.add(ocean);
 
     const beach = new THREE.Mesh(
-      new THREE.PlaneGeometry(760, 14),
-      new THREE.MeshStandardMaterial({ color: 0xfde68a, roughness: 0.9 })
+      new THREE.PlaneGeometry(780, 15),
+      new THREE.MeshStandardMaterial({ color: 0xfde68a, roughness: 0.88 })
     );
     beach.rotation.x = -Math.PI / 2;
     beach.position.set(0, 0.015, to3DZ(60));
     beach.receiveShadow = true;
     this.scene.add(beach);
 
-    // Distant Natural Mountain Perimeter Hills (so world never ends in void)
-    const hillMat = new THREE.MeshStandardMaterial({ color: 0x2d5a27, roughness: 0.95 });
-    for (let i = 0; i < 28; i++) {
-      const ang = (i / 28) * Math.PI * 2;
-      const dist = 285 + (i % 3) * 28;
-      // Leave north coast open to sea
+    // Distant Layered Mountain Range
+    const hillMat = new THREE.MeshStandardMaterial({ color: 0x264d21, roughness: 0.94 });
+    for (let i = 0; i < 32; i++) {
+      const ang = (i / 32) * Math.PI * 2;
+      const dist = 290 + (i % 3) * 30;
       if (Math.sin(ang) < -0.55) continue;
-      const hill = new THREE.Mesh(new THREE.ConeGeometry(34 + (i % 4) * 10, 26 + (i % 5) * 6, 7), hillMat);
-      hill.position.set(Math.cos(ang) * dist, 11, Math.sin(ang) * dist);
+      const hill = new THREE.Mesh(new THREE.ConeGeometry(36 + (i % 4) * 11, 28 + (i % 5) * 7, 9), hillMat);
+      hill.position.set(Math.cos(ang) * dist, 12, Math.sin(ang) * dist);
       this.scene.add(hill);
     }
 
@@ -381,7 +614,7 @@ export class GameEngine3D {
         new THREE.PlaneGeometry(z.w * SCALE, z.h * SCALE),
         new THREE.MeshStandardMaterial({
           color: new THREE.Color(z.groundColor),
-          roughness: 0.9,
+          roughness: 0.88,
           polygonOffset: true,
           polygonOffsetFactor: -1,
           polygonOffsetUnits: -1,
@@ -393,32 +626,47 @@ export class GameEngine3D {
       this.scene.add(pad);
     }
 
-    // Roads (y = 0.06)
+    // HD Asphalt, Drag & Dirt Roads with Normal Maps
     const asphaltTex = createRoadTexture('asphalt', this.maxAnisotropy);
     const dragTex = createRoadTexture('drag', this.maxAnisotropy);
     const dirtTex = createRoadTexture('dirt', this.maxAnisotropy);
+    const asphaltNorm = createRoadNormalMap('asphalt', this.maxAnisotropy);
+    const dirtNorm = createRoadNormalMap('dirt', this.maxAnisotropy);
 
     for (const r of ROADS) {
       const rw = r.w * SCALE;
       const rd = r.h * SCALE;
       const baseTex = r.surface === 'dirt' ? dirtTex : r.surface === 'drag' ? dragTex : asphaltTex;
+      const baseNorm = r.surface === 'dirt' ? dirtNorm : asphaltNorm;
+      const repX = rw > rd ? Math.max(1, rw / 12) : 1;
+      const repY = rw > rd ? 1 : Math.max(1, rd / 12);
+
       const tex = baseTex.clone();
       tex.needsUpdate = true;
-      if (rw > rd) {
-        tex.repeat.set(Math.max(1, rw / 12), 1);
-      } else {
-        tex.repeat.set(1, Math.max(1, rd / 12));
-      }
+      tex.repeat.set(repX, repY);
 
+      const norm = baseNorm.clone();
+      norm.needsUpdate = true;
+      norm.repeat.set(repX, repY);
+
+      const baseRoughness = r.surface === 'dirt' ? 0.94 : 0.66;
+      const roadMat = new THREE.MeshStandardMaterial({
+        map: tex,
+        normalMap: norm,
+        normalScale: new THREE.Vector2(r.surface === 'dirt' ? 1.15 : 0.72, r.surface === 'dirt' ? 1.15 : 0.72),
+        roughness: baseRoughness,
+        metalness: r.surface === 'dirt' ? 0.02 : 0.1,
+        envMapIntensity: r.surface === 'dirt' ? 0.65 : 1.0,
+        polygonOffset: true,
+        polygonOffsetFactor: -2,
+        polygonOffsetUnits: -2,
+      });
+      if (r.surface !== 'dirt') {
+        this.roadMaterials.push({ mat: roadMat, baseRoughness });
+      }
       const roadMesh = new THREE.Mesh(
         new THREE.PlaneGeometry(rw, rd),
-        new THREE.MeshStandardMaterial({
-          map: tex,
-          roughness: r.surface === 'dirt' ? 0.96 : 0.72,
-          polygonOffset: true,
-          polygonOffsetFactor: -2,
-          polygonOffsetUnits: -2,
-        })
+        roadMat
       );
       roadMesh.rotation.x = -Math.PI / 2;
       if (rw > rd) {
@@ -522,16 +770,20 @@ export class GameEngine3D {
       ring.position.set(to3DX(x2d), 0.12, to3DZ(y2d));
       this.scene.add(ring);
     };
-    addFacilityRing(2090, 1140, 0xf59e0b);
-    addFacilityRing(935, 1150, 0xec4899);
-    addFacilityRing(520, 440, 0xef4444);
-    addFacilityRing(3730, 890, 0xef4444);
-    addFacilityRing(980, 1690, 0x38bdf8);
+    addFacilityRing(2090, 1140, 0xf59e0b); // Bengkel
+    addFacilityRing(935, 1150, 0xec4899);  // Warung
+    addFacilityRing(520, 440, 0xef4444);   // Drag Strip
+    addFacilityRing(3730, 890, 0xef4444);  // Sirkuit Timur
+    addFacilityRing(980, 1690, 0x38bdf8);  // Puskesmas
+    addFacilityRing(1540, 1930, 0x10b981); // Rumah Kamu
+    addFacilityRing(2460, 1920, 0xf97316); // Toko Helm
+    addFacilityRing(1550, 1255, 0x3b82f6); // Pos Polisi
+    addFacilityRing(860, 2940, 0x84cc16);  // Start Kebun Sawit Race
 
-    // Danau Asri (South Park Lake + Wooden Pier)
+    // Danau Asri (South Park Lake + Wooden Pier) with Animated Water Normal Map
     const lakeMesh = new THREE.Mesh(
-      new THREE.CircleGeometry(21, 32),
-      new THREE.MeshStandardMaterial({ color: 0x0ea5e9, roughness: 0.14, metalness: 0.35 })
+      new THREE.CircleGeometry(21, 36),
+      waterMat
     );
     lakeMesh.rotation.x = -Math.PI / 2;
     lakeMesh.scale.set(1.55, 0.72, 1);
@@ -552,32 +804,54 @@ export class GameEngine3D {
     const lighthouse = new THREE.Group();
     lighthouse.position.set(to3DX(4120), 0, to3DZ(190));
     const lhBase = new THREE.Mesh(
-      new THREE.CylinderGeometry(1.15, 1.8, 11.5, 12),
+      new THREE.CylinderGeometry(1.15, 1.8, 11.5, 16),
       new THREE.MeshStandardMaterial({ color: 0xf8fafc, roughness: 0.45 })
     );
     lhBase.position.y = 5.75;
     lhBase.castShadow = true;
     const lhBand = new THREE.Mesh(
-      new THREE.CylinderGeometry(1.38, 1.54, 3.2, 12),
+      new THREE.CylinderGeometry(1.38, 1.54, 3.2, 16),
       new THREE.MeshStandardMaterial({ color: 0xdc2626, roughness: 0.45 })
     );
     lhBand.position.y = 6.2;
     const lhLamp = new THREE.Mesh(
-      new THREE.CylinderGeometry(0.95, 0.95, 1.5, 12),
-      new THREE.MeshStandardMaterial({ color: 0xfef08a, emissive: 0xfacc15, emissiveIntensity: 1.5 })
+      new THREE.CylinderGeometry(0.95, 0.95, 1.5, 16),
+      new THREE.MeshStandardMaterial({ color: 0xfef08a, emissive: 0xfacc15, emissiveIntensity: 1.8 })
     );
     lhLamp.position.y = 12.1;
     const lhCap = new THREE.Mesh(
-      new THREE.ConeGeometry(1.25, 1.3, 12),
+      new THREE.ConeGeometry(1.25, 1.3, 16),
       new THREE.MeshStandardMaterial({ color: 0x1e293b, roughness: 0.5 })
     );
     lhCap.position.y = 13.5;
     lighthouse.add(lhBase, lhBand, lhLamp, lhCap);
     this.scene.add(lighthouse);
 
-    // 3D Buildings
+    // 3D Buildings + collect wall materials, warga porch lamps, and light anchors
     for (const b of BUILDINGS) {
       const b3d = createBuilding3D(b, SCALE, WORLD_WIDTH, WORLD_HEIGHT, this.maxAnisotropy);
+      if (b3d.userData.wallMat) {
+        this.buildingWallMats.push(b3d.userData.wallMat as THREE.MeshStandardMaterial);
+      }
+      const wMats = b3d.userData.wargaLanternMats as THREE.MeshStandardMaterial[] | undefined;
+      if (wMats) {
+        for (const m of wMats) this.wargaLampMats.push(m);
+      }
+      const wHalos = b3d.userData.wargaHalos as THREE.Mesh[] | undefined;
+      if (wHalos) {
+        for (const h of wHalos) this.wargaLampHalos.push(h);
+      }
+      const wOffsets = b3d.userData.wargaLightWorldOffsets as { dx: number; y: number; dz: number }[] | undefined;
+      if (wOffsets) {
+        for (const off of wOffsets) {
+          this.lightAnchors.push({
+            x: b3d.position.x + off.dx,
+            y: off.y,
+            z: b3d.position.z + off.dz,
+            maxIntensity: 4.2,
+          });
+        }
+      }
       this.scene.add(b3d);
     }
 
@@ -588,32 +862,180 @@ export class GameEngine3D {
       this.scene.add(tree);
     }
 
-    // 3D Street Lamps
-    const postMat = new THREE.MeshStandardMaterial({ color: 0x334155, metalness: 0.7, roughness: 0.4 });
+    // 3D Oil Palm Trees (Kebun Sawit)
+    for (const p of PALM_TREES) {
+      const palm = createOilPalm3D(p.scale, this.maxAnisotropy);
+      palm.position.set(to3DX(p.x), groundHeightAt(p.x, p.y), to3DZ(p.y));
+      this.scene.add(palm);
+    }
+
+    // Lively Indonesian Village Street Props (Gerobak, Umbul-umbul, Benches, Shrubs, Parked Scooters)
+    const gerobakSpots = [
+      { x: 1030, y: 1230, rot: 0, color: 0xef4444 },   // Bakso dekat Warung Mbah
+      { x: 1270, y: 1050, rot: 1.4, color: 0x0ea5e9 }, // Es Teh Alun-Alun
+      { x: 1580, y: 840, rot: -0.6, color: 0xf59e0b }, // Martabak Alun-Alun
+      { x: 520, y: 840, rot: 0.2, color: 0x10b981 },   // Jajanan depan SMA Harapan
+      { x: 2220, y: 1245, rot: 3.14, color: 0xea580c },// Kopi dekat Bengkel
+      { x: 2560, y: 1255, rot: 0, color: 0xec4899 },   // Gerobak Pasar Sentral
+      { x: 2210, y: 2430, rot: 0.4, color: 0x22c55e }, // Cilok Taman Danau Asri
+    ];
+    for (const gp of gerobakSpots) {
+      const g = createVillageProp3D('gerobak', gp.color);
+      g.position.set(to3DX(gp.x), groundHeightAt(gp.x, gp.y), to3DZ(gp.y));
+      g.rotation.y = gp.rot;
+      const glowMats = g.userData.glowMats as THREE.MeshStandardMaterial[] | undefined;
+      if (glowMats) {
+        for (const gm of glowMats) this.wargaLampMats.push(gm);
+      }
+      this.scene.add(g);
+    }
+
+    const umbulColors = [0xdc2626, 0xfacc15, 0x2563eb, 0x16a34a, 0xf97316];
+    const umbulSpots = [
+      { x: 1160, y: 1280 }, { x: 1320, y: 1280 }, { x: 1480, y: 1280 }, { x: 1640, y: 1280 },
+      { x: 1200, y: 780 }, { x: 1410, y: 780 }, { x: 1620, y: 780 },
+      { x: 560, y: 250 }, { x: 1000, y: 250 }, { x: 1500, y: 250 }, { x: 2000, y: 250 }, { x: 2500, y: 250 }, { x: 2980, y: 250 },
+      { x: 860, y: 2880 }, { x: 960, y: 2880 },
+    ];
+    umbulSpots.forEach((up, idx) => {
+      const u = createVillageProp3D('umbul', umbulColors[idx % umbulColors.length]);
+      u.position.set(to3DX(up.x), groundHeightAt(up.x, up.y), to3DZ(up.y));
+      u.rotation.y = (idx * 0.7) % Math.PI;
+      this.scene.add(u);
+    });
+
+    const benchSpots = [
+      { x: 1340, y: 900, rot: 0 }, { x: 1480, y: 900, rot: 0 },
+      { x: 1340, y: 990, rot: Math.PI }, { x: 1480, y: 990, rot: Math.PI },
+      { x: 2180, y: 2520, rot: 0.5 }, { x: 2420, y: 2520, rot: -0.5 },
+      { x: 1460, y: 1960, rot: 0 }, { x: 1960, y: 1960, rot: 0 },
+      { x: 520, y: 760, rot: 0 },
+    ];
+    for (const bp of benchSpots) {
+      const b = createVillageProp3D('bench');
+      b.position.set(to3DX(bp.x), groundHeightAt(bp.x, bp.y), to3DZ(bp.y));
+      b.rotation.y = bp.rot;
+      this.scene.add(b);
+    }
+
+    const shrubColors = [0xf43f5e, 0xfacc15, 0xa855f7, 0xf97316];
+    const shrubSpots = [
+      { x: 1310, y: 940 }, { x: 1510, y: 940 }, { x: 1410, y: 860 }, { x: 1410, y: 1020 },
+      { x: 1620, y: 1940 }, { x: 2040, y: 1940 }, { x: 2400, y: 1940 },
+      { x: 870, y: 1180 }, { x: 2150, y: 1180 }, { x: 2140, y: 2630 }, { x: 2460, y: 2630 },
+    ];
+    shrubSpots.forEach((sp, idx) => {
+      const sh = createVillageProp3D('shrub', shrubColors[idx % shrubColors.length]);
+      sh.position.set(to3DX(sp.x), groundHeightAt(sp.x, sp.y), to3DZ(sp.y));
+      this.scene.add(sh);
+    });
+
+    // Parked civilian village motorcycles near Warung, Pasar, Sekolah & Bengkel
+    const parkedDefs = [
+      { id: 'beat_street', x: 890, y: 1215, ang: 0.4 },
+      { id: 'supra_x125', x: 2015, y: 1220, ang: -0.3 },
+      { id: 'vario_160', x: 2510, y: 1230, ang: 0.7 },
+      { id: 'mio_m3', x: 470, y: 805, ang: 1.1 },
+      { id: 'klx_150', x: 910, y: 2945, ang: -0.5 },
+    ];
+    for (const pd of parkedDefs) {
+      const pb = createMotorcycle3D(getBikeById(pd.id), false, this.contactShadowTex, {
+        maxAnisotropy: this.maxAnisotropy,
+      });
+      pb.root.position.set(to3DX(pd.x), groundHeightAt(pd.x, pd.y), to3DZ(pd.y));
+      pb.root.rotation.y = -pd.ang;
+      this.scene.add(pb.root);
+    }
+
+    // 3D Street Lamps + Cobra-Head Fixture + Downward Light Cone + Warm Ground Pools at Night/Senja
+    const postMat = new THREE.MeshStandardMaterial({ color: 0x334155, metalness: 0.78, roughness: 0.34 });
+    const haloGeo = new THREE.CircleGeometry(5.6, 22);
+    const coneGeo = new THREE.ConeGeometry(3.4, 5.2, 16, 1, true);
     for (const l of STREET_LAMPS) {
       const lamp = new THREE.Group();
-      lamp.position.set(to3DX(l.x), 0, to3DZ(l.y));
-      const post = new THREE.Mesh(new THREE.CylinderGeometry(0.1, 0.14, 5.2, 8), postMat);
-      post.position.y = 2.6;
+      const lx3 = to3DX(l.x);
+      const lz3 = to3DZ(l.y);
+      const ly3 = groundHeightAt(l.x, l.y);
+      lamp.position.set(lx3, ly3, lz3);
+
+      const basePlinth = new THREE.Mesh(new THREE.CylinderGeometry(0.24, 0.32, 0.42, 10), postMat);
+      basePlinth.position.y = 0.21;
+      const post = new THREE.Mesh(new THREE.CylinderGeometry(0.09, 0.14, 5.4, 10), postMat);
+      post.position.y = 2.7;
+      post.castShadow = true;
+      const arm = new THREE.Mesh(new THREE.BoxGeometry(1.15, 0.09, 0.1), postMat);
+      arm.position.set(0.45, 5.38, 0);
+      arm.rotation.z = 0.1;
+      const hood = new THREE.Mesh(new THREE.BoxGeometry(0.56, 0.12, 0.28), postMat);
+      hood.position.set(0.95, 5.44, 0);
+
       const bulb = new THREE.Mesh(
-        new THREE.SphereGeometry(0.28, 10, 8),
+        new THREE.SphereGeometry(0.24, 12, 10),
         new THREE.MeshStandardMaterial({ color: 0xfef08a, emissive: 0xfde047, emissiveIntensity: 0.2 })
       );
-      bulb.position.y = 5.3;
-      lamp.add(post, bulb);
+      bulb.position.set(0.95, 5.33, 0);
+
+      const cone = new THREE.Mesh(
+        coneGeo,
+        new THREE.MeshBasicMaterial({
+          color: 0xfef08a,
+          transparent: true,
+          opacity: 0,
+          depthWrite: false,
+          side: THREE.DoubleSide,
+          blending: THREE.AdditiveBlending,
+        })
+      );
+      cone.position.set(0.95, 2.7, 0);
+      this.lampCones.push(cone);
+
+      const halo = new THREE.Mesh(
+        haloGeo,
+        new THREE.MeshBasicMaterial({
+          color: 0xfde68a,
+          transparent: true,
+          opacity: 0,
+          depthWrite: false,
+          blending: THREE.AdditiveBlending,
+        })
+      );
+      halo.rotation.x = -Math.PI / 2;
+      halo.position.set(0.95, 0.085, 0);
+      this.lampHalos.push(halo);
+
+      lamp.add(basePlinth, post, arm, hood, bulb, cone, halo);
       this.lampBulbs.push(bulb);
+      this.lightAnchors.push({ x: lx3 + 0.95, y: ly3 + 5.1, z: lz3, maxIntensity: 6.2 });
       this.scene.add(lamp);
     }
   }
 
+  private getBikeAppearanceSignature(): string {
+    const sticker = this.save.bikeStickers?.[this.save.activeBikeId];
+    return `${this.save.activeBikeId}|${this.save.activeHelmetId}|${this.save.plateText}|${this.save.plateStyle}|${sticker?.dataUrl ?? ''}|${sticker?.placement ?? ''}`;
+  }
+
+  private createPlayerBikeOptions() {
+    const sticker = this.save.bikeStickers?.[this.save.activeBikeId];
+    return {
+      plateText: this.save.plateText,
+      plateStyle: this.save.plateStyle,
+      helmet: getHelmetById(this.save.activeHelmetId),
+      stickerUrl: sticker?.dataUrl,
+      stickerPlacement: sticker?.placement ?? 'body',
+      maxAnisotropy: this.maxAnisotropy,
+    };
+  }
+
   private buildPlayerActors() {
     const bike = getBikeById(this.save.activeBikeId);
-    this.builtBikeId = bike.id;
+    this.bikeMeshSignature = this.getBikeAppearanceSignature();
+    const opts = this.createPlayerBikeOptions();
 
-    this.playerBikeRig = createMotorcycle3D(bike, true, this.contactShadowTex);
+    this.playerBikeRig = createMotorcycle3D(bike, true, this.contactShadowTex, opts);
     this.scene.add(this.playerBikeRig.root);
 
-    this.parkedBikeRig = createMotorcycle3D(bike, false, this.contactShadowTex);
+    this.parkedBikeRig = createMotorcycle3D(bike, false, this.contactShadowTex, opts);
     this.parkedBikeRig.root.visible = false;
     this.scene.add(this.parkedBikeRig.root);
 
@@ -622,24 +1044,27 @@ export class GameEngine3D {
     this.scene.add(this.playerWalkerRig.root);
   }
 
-  private rebuildPlayerBikeMesh() {
+  private rebuildPlayerBikeMesh(force = false) {
+    const sig = this.getBikeAppearanceSignature();
+    if (!force && this.bikeMeshSignature === sig) return;
+    this.bikeMeshSignature = sig;
+
     const bike = getBikeById(this.save.activeBikeId);
-    if (this.builtBikeId === bike.id) return;
-    this.builtBikeId = bike.id;
+    const opts = this.createPlayerBikeOptions();
 
     this.scene.remove(this.playerBikeRig.root);
     this.scene.remove(this.parkedBikeRig.root);
 
-    this.playerBikeRig = createMotorcycle3D(bike, true, this.contactShadowTex);
+    this.playerBikeRig = createMotorcycle3D(bike, true, this.contactShadowTex, opts);
     this.scene.add(this.playerBikeRig.root);
 
-    this.parkedBikeRig = createMotorcycle3D(bike, false, this.contactShadowTex);
+    this.parkedBikeRig = createMotorcycle3D(bike, false, this.contactShadowTex, opts);
     this.parkedBikeRig.root.visible = !this.player.isRiding;
     this.scene.add(this.parkedBikeRig.root);
   }
 
   private initNpcsAndTraffic3D() {
-    this.npcs = NPCS.map((n) => {
+    this.npcs = NPCS.map((n, idx) => {
       const runtime: NpcRuntime = {
         ...n,
         x: n.homeX,
@@ -655,6 +1080,7 @@ export class GameEngine3D {
       const rig = createCharacter3D(n.shirtColor, n.hairColor, {
         isQuestTarget: !n.isRoamer,
         shadowTex: this.contactShadowTex,
+        variantSeed: idx + 1,
       });
       rig.root.position.set(to3DX(n.homeX), groundHeightAt(n.homeX, n.homeY), to3DZ(n.homeY));
       this.scene.add(rig.root);
@@ -662,21 +1088,48 @@ export class GameEngine3D {
       return runtime;
     });
 
-    const colors = ['#38BDF8', '#F43F5E', '#A855F7', '#FACC15', '#10B981', '#E2E8F0'];
+    const colors = ['#38BDF8', '#F43F5E', '#A855F7', '#FACC15', '#10B981', '#E2E8F0', '#F97316', '#2563EB'];
+    const trafficBikeIds = ['mio_m3', 'beat_street', 'supra_x125', 'vario_160', 'vixion_150', 'klx_150', 'ninja_rr'];
     const defs = [
       { x: 400, y: 1320, angle: 0, color: colors[0], axis: 'x' as const, min: 240, max: 3360, speed: 155 },
+      { x: 1650, y: 1320, angle: 0, color: colors[6], axis: 'x' as const, min: 240, max: 3360, speed: 175 },
       { x: 2900, y: 1385, angle: Math.PI, color: colors[1], axis: 'x' as const, min: 240, max: 3360, speed: -165 },
+      { x: 1100, y: 1385, angle: Math.PI, color: colors[7], axis: 'x' as const, min: 240, max: 3360, speed: -145 },
+      { x: 950, y: 310, angle: 0, color: colors[3], axis: 'x' as const, min: 350, max: 3250, speed: 210 },
+      { x: 2400, y: 350, angle: Math.PI, color: colors[4], axis: 'x' as const, min: 350, max: 3250, speed: -195 },
       { x: 1400, y: 2075, angle: 0, color: colors[2], axis: 'x' as const, min: 860, max: 2800, speed: 130 },
+      { x: 2250, y: 2110, angle: Math.PI, color: colors[5], axis: 'x' as const, min: 860, max: 2800, speed: -138 },
+      { x: 1450, y: 2850, angle: 0, color: colors[6], axis: 'x' as const, min: 650, max: 3000, speed: 125 },
       { x: 740, y: 500, angle: Math.PI / 2, color: colors[3], axis: 'y' as const, min: 300, max: 1360, speed: 145 },
+      { x: 780, y: 1100, angle: -Math.PI / 2, color: colors[1], axis: 'y' as const, min: 300, max: 1360, speed: -140 },
       { x: 1800, y: 2100, angle: -Math.PI / 2, color: colors[4], axis: 'y' as const, min: 450, max: 2300, speed: -155 },
+      { x: 1845, y: 900, angle: Math.PI / 2, color: colors[0], axis: 'y' as const, min: 450, max: 2300, speed: 162 },
       { x: 2820, y: 700, angle: Math.PI / 2, color: colors[5], axis: 'y' as const, min: 450, max: 2250, speed: 150 },
+      { x: 2860, y: 1800, angle: -Math.PI / 2, color: colors[7], axis: 'y' as const, min: 450, max: 2250, speed: -158 },
+      { x: 3730, y: 1200, angle: Math.PI / 2, color: colors[2], axis: 'y' as const, min: 450, max: 2200, speed: 185 },
     ];
-    this.traffic = defs.map((d) => {
-      const dummyBike = { ...getBikeById('mio_m3'), color: d.color, accentColor: '#0F172A' };
-      const rig = createMotorcycle3D(dummyBike, true, this.contactShadowTex);
+    this.traffic = defs.map((d, idx) => {
+      const spec = getBikeById(trafficBikeIds[idx % trafficBikeIds.length]);
+      const dummyBike = { ...spec, color: d.color, accentColor: '#0F172A' };
+      const rig = createMotorcycle3D(dummyBike, true, this.contactShadowTex, {
+        maxAnisotropy: this.maxAnisotropy,
+      });
       this.scene.add(rig.root);
       return { ...d, rig };
     });
+
+    // Police Traffic Patrol Unit on Boulevard & Drag Strip perimeter
+    const polRig = createPolicePatrolBike3D(this.contactShadowTex);
+    this.scene.add(polRig.root);
+    this.policePatrol = {
+      x: 1550,
+      y: 1350,
+      angle: 0,
+      dir: 1,
+      minX: 480,
+      maxX: 3150,
+      rig: polRig,
+    };
   }
 
   private buildMarkersAndRain3D() {
@@ -772,9 +1225,51 @@ export class GameEngine3D {
     this.camera.aspect = w / h;
     this.camera.updateProjectionMatrix();
     this.renderer.setSize(w, h);
+    if (this.composer) {
+      this.composer.setSize(w, h);
+    }
+    if (this.bloomPass) {
+      this.bloomPass.resolution.set(w, h);
+    }
   };
 
   private handleContextLost = (e: Event) => {
+    e.preventDefault();
+  };
+
+  private handlePointerDown = (e: PointerEvent) => {
+    if (this.paused || this.lobbyMode) return;
+    if (this.orbitPointerId === null && (e.pointerType === 'touch' || e.button === 0 || e.button === 2)) {
+      this.orbitPointerId = e.pointerId;
+      this.mouseOrbitActive = true;
+      this.lastMousePos = { x: e.clientX, y: e.clientY };
+    }
+  };
+
+  private handlePointerMove = (e: PointerEvent) => {
+    if (!this.mouseOrbitActive || e.pointerId !== this.orbitPointerId || this.paused || this.lobbyMode) return;
+    const dx = e.clientX - this.lastMousePos.x;
+    const dy = e.clientY - this.lastMousePos.y;
+    this.lastMousePos = { x: e.clientX, y: e.clientY };
+    const sens = e.pointerType === 'touch' ? 0.008 : 0.0065;
+    this.camYawOffset += dx * sens;
+    this.camPitchOffset = THREE.MathUtils.clamp(this.camPitchOffset + dy * sens * 0.7, -0.3, 0.72);
+  };
+
+  private handlePointerUp = (e: PointerEvent) => {
+    if (e.pointerId === this.orbitPointerId) {
+      this.orbitPointerId = null;
+      this.mouseOrbitActive = false;
+    }
+  };
+
+  private handleWheel = (e: WheelEvent) => {
+    if (this.paused || this.lobbyMode) return;
+    e.preventDefault();
+    this.camZoomOffset = THREE.MathUtils.clamp(this.camZoomOffset + e.deltaY * 0.005, -2.0, 5.5);
+  };
+
+  private handleCanvasContextMenu = (e: MouseEvent) => {
     e.preventDefault();
   };
 
@@ -783,6 +1278,12 @@ export class GameEngine3D {
     window.addEventListener('keyup', this.handleKeyUp);
     window.addEventListener('blur', this.handleBlur);
     window.addEventListener('resize', this.handleResize);
+    this.renderer.domElement.addEventListener('pointerdown', this.handlePointerDown);
+    window.addEventListener('pointermove', this.handlePointerMove);
+    window.addEventListener('pointerup', this.handlePointerUp);
+    window.addEventListener('pointercancel', this.handlePointerUp);
+    this.renderer.domElement.addEventListener('wheel', this.handleWheel, { passive: false });
+    this.renderer.domElement.addEventListener('contextmenu', this.handleCanvasContextMenu);
     this.renderer.domElement.addEventListener('webglcontextlost', this.handleContextLost);
   }
 
@@ -794,8 +1295,15 @@ export class GameEngine3D {
     window.removeEventListener('keyup', this.handleKeyUp);
     window.removeEventListener('blur', this.handleBlur);
     window.removeEventListener('resize', this.handleResize);
+    this.renderer.domElement.removeEventListener('pointerdown', this.handlePointerDown);
+    window.removeEventListener('pointermove', this.handlePointerMove);
+    window.removeEventListener('pointerup', this.handlePointerUp);
+    window.removeEventListener('pointercancel', this.handlePointerUp);
+    this.renderer.domElement.removeEventListener('wheel', this.handleWheel);
+    this.renderer.domElement.removeEventListener('contextmenu', this.handleCanvasContextMenu);
     this.renderer.domElement.removeEventListener('webglcontextlost', this.handleContextLost);
     soundEngine.updateEngine(false, 0, 'matic', false, false);
+    this.composer?.dispose();
     this.renderer.dispose();
     if (this.renderer.domElement.parentNode === this.container) {
       this.container.removeChild(this.renderer.domElement);
@@ -837,7 +1345,11 @@ export class GameEngine3D {
         soundEngine.updateEngine(false, 0, 'matic', false, false);
       }
 
-      this.renderer.render(this.scene, this.camera);
+      if (this.composer && !this.isSoftwareGl) {
+        this.composer.render();
+      } else {
+        this.renderer.render(this.scene, this.camera);
+      }
       this.justPressed.clear();
 
       if (this.isSoftwareGl) {
@@ -855,7 +1367,8 @@ export class GameEngine3D {
   }
 
   private updateLobbyOrbit(dt: number) {
-    this.lobbyOrbitAngle += dt * 0.28;
+    this.lobbyOrbitAngle += dt * (this.lobbyCinematic ? 0.36 : 0.28);
+    this.lobbyCinematicTimer += dt;
     const px = to3DX(this.player.x);
     const pz = to3DZ(this.player.y);
     const py = groundHeightAt(this.player.x, this.player.y);
@@ -868,22 +1381,57 @@ export class GameEngine3D {
     this.updateNpcs(dt);
     this.syncVisuals3D(dt);
 
-    const radius = 5.4;
-    this.camera.position.set(
-      px + Math.cos(this.lobbyOrbitAngle) * radius,
-      py + 2.35,
-      pz + Math.sin(this.lobbyOrbitAngle) * radius
-    );
-    this.camera.lookAt(px, py + 0.9, pz);
+    if (this.lobbyCinematic) {
+      const shotIdx = Math.floor(this.lobbyCinematicTimer / 5.5) % 4;
+      const t = this.lobbyCinematicTimer;
+      if (shotIdx === 0) {
+        // Low-angle hero orbit showing front plate & USD fork
+        const r = 4.2;
+        _camTargetPos.set(px + Math.cos(t * 0.45) * r, py + 1.15, pz + Math.sin(t * 0.45) * r);
+        _camLookAt.set(px, py + 0.8, pz);
+      } else if (shotIdx === 1) {
+        // Side rolling exhaust & wheel showcase
+        const sweep = ((t % 5.5) / 5.5 - 0.5) * 4.5;
+        _camTargetPos.set(px + sweep, py + 1.35, pz + 4.4);
+        _camLookAt.set(px, py + 0.72, pz);
+      } else if (shotIdx === 2) {
+        // Rear 3/4 tail & license plate reveal
+        _camTargetPos.set(px - 3.6, py + 1.55 + Math.sin(t * 0.9) * 0.25, pz - 2.4);
+        _camLookAt.set(px + 0.6, py + 0.75, pz);
+      } else {
+        // Sweeping elevated town vista
+        const r = 8.4;
+        _camTargetPos.set(px + Math.cos(t * 0.35) * r, py + 4.4, pz + Math.sin(t * 0.35) * r);
+        _camLookAt.set(px, py + 0.85, pz);
+      }
+      this.camera.position.x = THREE.MathUtils.damp(this.camera.position.x, _camTargetPos.x, 3.8, dt);
+      this.camera.position.y = THREE.MathUtils.damp(this.camera.position.y, _camTargetPos.y, 3.8, dt);
+      this.camera.position.z = THREE.MathUtils.damp(this.camera.position.z, _camTargetPos.z, 3.8, dt);
+      this.camera.lookAt(_camLookAt);
+    } else {
+      const radius = 5.4;
+      this.camera.position.set(
+        px + Math.cos(this.lobbyOrbitAngle) * radius,
+        py + 2.35,
+        pz + Math.sin(this.lobbyOrbitAngle) * radius
+      );
+      this.camera.lookAt(px, py + 0.9, pz);
+    }
   }
 
   public setLobbyMode(active: boolean) {
     this.lobbyMode = active;
-    if (active) {
-      soundEngine.updateEngine(false, 0, 'matic', false, false);
-    } else {
+    if (!active) {
+      this.lobbyCinematic = false;
       this.emitHud();
+    } else {
+      soundEngine.updateEngine(false, 0, 'matic', false, false);
     }
+  }
+
+  public setLobbyCinematic(enabled: boolean) {
+    this.lobbyCinematic = enabled;
+    this.lobbyCinematicTimer = 0;
   }
 
   public setPaused(p: boolean) {
@@ -893,6 +1441,7 @@ export class GameEngine3D {
       this.justPressed.clear();
       this.moveAnalog = { x: 0, y: 0 };
       this.cameraAnalog = { x: 0, y: 0 };
+      this.mouseOrbitActive = false;
       this.touchActions = { gas: false, brake: false, nos: false };
     }
   }
@@ -911,10 +1460,24 @@ export class GameEngine3D {
     this.touchActions[action] = active;
   }
 
+  private consumeStamina(amount: number) {
+    if (this.save.stamina > 0) {
+      this.save.stamina = Math.max(0, this.save.stamina - amount);
+    } else {
+      // Stamina depleted: drains player HP!
+      this.save.hp = Math.max(1, this.save.hp - Math.max(1, Math.round(amount * 0.45)));
+      if (this.staminaDrainWarnTimer <= 0) {
+        this.staminaDrainWarnTimer = 3.5;
+        this.showNotification('Stamina habis! Darah mulai berkurang — istirahat di Rumah atau jajan Warung!', 3.2);
+      }
+    }
+  }
+
   public triggerJump() {
     if (this.paused || this.lobbyMode) return;
     if (this.player.airHeight > 0.05) return;
     soundEngine.init();
+    this.consumeStamina(this.player.isRiding ? 6 : 9);
     this.player.airVelY = this.player.isRiding ? 10.4 : 8.2;
     this.player.airHeight = 0.06;
     if (this.player.isRiding) {
@@ -985,10 +1548,14 @@ export class GameEngine3D {
   }
 
   public updateSettings(next: GameSettings) {
+    const qualityChanged = next.graphicsQuality !== this.settings.graphicsQuality;
     this.settings = { ...next };
     soundEngine.applySettings(next);
     if (!next.autoWeather) {
       this.weather = next.manualWeather;
+    }
+    if (qualityChanged) {
+      this.rebuildPostProcessing();
     }
   }
 
@@ -1057,6 +1624,7 @@ export class GameEngine3D {
 
   public triggerAttack() {
     if (this.paused || this.lobbyMode || this.player.isRiding || this.player.attackCooldown > 0) return;
+    this.consumeStamina(10);
     this.player.attackTimer = 0.24;
     this.player.attackCooldown = 0.34;
     let hitAny = false;
@@ -1334,10 +1902,155 @@ export class GameEngine3D {
     }
     this.save.money -= cost;
     this.save.hp = Math.min(this.save.maxHp, this.save.hp + amount);
+    this.save.stamina = Math.min(this.save.maxStamina, this.save.stamina + Math.round(amount * 0.9));
     soundEngine.playCashOrUpgrade();
     persistSaveState(this.save);
     this.callbacks.onSaveChanged({ ...this.save });
-    this.showNotification(`${itemLabel} dinikmati! Darah +${amount}`);
+    this.showNotification(`${itemLabel} dinikmati! Darah +${amount} & Stamina pulih!`);
+    this.emitHud();
+    return true;
+  }
+
+  public sleepAtHome() {
+    const wasNight = this.weather === 'MALAM' || this.weather === 'SENJA';
+    this.save.hp = this.save.maxHp;
+    this.save.stamina = this.save.maxStamina;
+    this.weather = 'CERAH';
+    this.weatherIndex = 0;
+    this.weatherTimer = 0;
+    if (!this.settings.autoWeather) {
+      this.settings.manualWeather = 'CERAH';
+    }
+    soundEngine.playQuestComplete();
+    persistSaveState(this.save);
+    this.callbacks.onSaveChanged({ ...this.save });
+    this.showNotification(
+      wasNight
+        ? 'Tidur nyenyak! Malam berganti Siang Cerah · Darah & Stamina 100%.'
+        : 'Istirahat di Rumah selesai! Darah & Stamina penuh 100%.',
+      5
+    );
+    this.emitHud();
+  }
+
+  public buyAndEquipHelmet(helmetId: string): boolean {
+    const helmet = getHelmetById(helmetId);
+    if (this.save.ownedHelmetIds.includes(helmetId)) {
+      this.save.activeHelmetId = helmetId;
+      this.rebuildPlayerBikeMesh(true);
+      soundEngine.playUiClick();
+      persistSaveState(this.save);
+      this.callbacks.onSaveChanged({ ...this.save });
+      this.showNotification(`Helm dipakai: ${helmet.name}`);
+      this.emitHud();
+      return true;
+    }
+    if (this.save.money < helmet.price) {
+      this.showNotification('Duit tidak cukup untuk membeli helm ini!');
+      return false;
+    }
+    this.save.money -= helmet.price;
+    this.save.ownedHelmetIds = [...this.save.ownedHelmetIds, helmetId];
+    this.save.activeHelmetId = helmetId;
+    this.rebuildPlayerBikeMesh(true);
+    soundEngine.playCashOrUpgrade();
+    persistSaveState(this.save);
+    this.callbacks.onSaveChanged({ ...this.save });
+    this.showNotification(`Helm baru dibeli & dipakai: ${helmet.name}!`);
+    this.emitHud();
+    return true;
+  }
+
+  public updatePlate(plateText: string, plateStyle: PlateStyle) {
+    const clean = plateText.toUpperCase().replace(/[^A-Z0-9 ]/g, '').slice(0, 11) || 'B 4412 EDC';
+    this.save.plateText = clean;
+    this.save.plateStyle = plateStyle;
+    this.rebuildPlayerBikeMesh(true);
+    soundEngine.playCashOrUpgrade();
+    persistSaveState(this.save);
+    this.callbacks.onSaveChanged({ ...this.save });
+    this.showNotification(`Plat Depan & Belakang diperbarui: ${clean}`);
+    this.emitHud();
+  }
+
+  public setBikeSticker(bikeId: string, sticker: BikeStickerConfig | null) {
+    const nextStickers = { ...(this.save.bikeStickers ?? {}) };
+    if (sticker) {
+      nextStickers[bikeId] = sticker;
+    } else {
+      delete nextStickers[bikeId];
+    }
+    this.save.bikeStickers = nextStickers;
+    this.rebuildPlayerBikeMesh(true);
+    soundEngine.playCashOrUpgrade();
+    persistSaveState(this.save);
+    this.callbacks.onSaveChanged({ ...this.save });
+    this.showNotification(sticker ? 'Stiker / Livery berhasil ditempel ke motor!' : 'Stiker motor dilepas.');
+    this.emitHud();
+  }
+
+  public payPoliceFine(): boolean {
+    if (this.save.money < POLICE_FINE_AMOUNT) {
+      this.showNotification(`Duit kurang dari ${formatRupiah(POLICE_FINE_AMOUNT)}!`);
+      return false;
+    }
+    this.save.money -= POLICE_FINE_AMOUNT;
+    this.policeAlert = 0;
+    this.policeTicketCooldown = 14;
+    this.player.speed = 0;
+    soundEngine.playCashOrUpgrade();
+    persistSaveState(this.save);
+    this.callbacks.onSaveChanged({ ...this.save });
+    this.showNotification(`Denda tilang ${formatRupiah(POLICE_FINE_AMOUNT)} dibayar. Jangan kebut di jalan umum!`);
+    this.emitHud();
+    return true;
+  }
+
+  public surrenderBikeToPolice() {
+    const takenId = this.save.activeBikeId;
+    const takenBike = getBikeById(takenId);
+    if (!this.save.impoundedBikeIds.includes(takenId)) {
+      this.save.impoundedBikeIds = [...this.save.impoundedBikeIds, takenId];
+    }
+    const remaining = this.save.ownedBikeIds.filter((id) => id !== takenId);
+    this.save.ownedBikeIds = remaining.length > 0 ? remaining : ['mio_m3'];
+    if (remaining.length === 0 && !this.save.ownedBikeIds.includes('mio_m3')) {
+      this.save.ownedBikeIds = ['mio_m3'];
+    }
+    this.save.activeBikeId = this.save.ownedBikeIds[0];
+    this.policeAlert = 0;
+    this.policeTicketCooldown = 14;
+    this.player.speed = 0;
+    this.player.isRiding = remaining.length > 0;
+    this.rebuildPlayerBikeMesh(true);
+    soundEngine.playHurt();
+    persistSaveState(this.save);
+    this.callbacks.onSaveChanged({ ...this.save });
+    this.showNotification(
+      `${takenBike.brand} ${takenBike.name} disita ke Pos Polisi! Tebus Rp 190.000 di Pos Polisi.`,
+      6
+    );
+    this.emitHud();
+  }
+
+  public releaseImpoundedBike(bikeId: string): boolean {
+    if (this.save.money < POLICE_FINE_AMOUNT) {
+      this.showNotification(`Duit kurang! Butuh ${formatRupiah(POLICE_FINE_AMOUNT)} untuk tebus motor.`);
+      return false;
+    }
+    this.save.money -= POLICE_FINE_AMOUNT;
+    this.save.impoundedBikeIds = this.save.impoundedBikeIds.filter((id) => id !== bikeId);
+    if (!this.save.ownedBikeIds.includes(bikeId)) {
+      this.save.ownedBikeIds = [...this.save.ownedBikeIds, bikeId];
+    }
+    this.save.activeBikeId = bikeId;
+    this.player.isRiding = true;
+    this.rebuildPlayerBikeMesh(true);
+    soundEngine.playCashOrUpgrade();
+    persistSaveState(this.save);
+    this.callbacks.onSaveChanged({ ...this.save });
+    const b = getBikeById(bikeId);
+    this.showNotification(`${b.brand} ${b.name} berhasil ditebus dari Pos Polisi!`);
     this.emitHud();
     return true;
   }
@@ -1461,52 +2174,92 @@ export class GameEngine3D {
       this.lightningFlash = Math.max(0, this.lightningFlash - dt * 2.8);
     }
 
-    // Atmosphere & Lighting colors smoothly damped
-    let targetSky = 0x7dd3fc;
+    // Atmosphere, SkyDome, Clouds, Stars & Lighting smoothly damped
+    let targetTopSky = 0x0284c7;
+    let targetHorizonSky = 0xbae6fd;
+    let targetCloudHex = 0xffffff;
     let targetFog = 0x93c5fd;
-    let fogDensity = 0.0042;
-    let sunIntensity = 1.8;
+    let fogDensity = 0.0036;
+    let sunIntensity = 1.95;
     let sunHex = 0xfffbeb;
-    let hemiIntensity = 0.78;
+    let hemiIntensity = 0.84;
+    let cloudCover = 0.42;
+    let starStrength = 0.0;
+    let sunOffX = 38;
+    let sunOffY = 66;
+    let sunOffZ = 28;
     let headlightOn = false;
 
     if (this.weather === 'SENJA') {
-      targetSky = 0xfb923c;
-      targetFog = 0xfdba74;
-      fogDensity = 0.0058;
-      sunIntensity = 1.45;
-      sunHex = 0xf97316;
-      hemiIntensity = 0.65;
+      targetTopSky = 0x4c1d95;
+      targetHorizonSky = 0xf97316;
+      targetCloudHex = 0xfdba74;
+      targetFog = 0xfb923c;
+      fogDensity = 0.0048;
+      sunIntensity = 1.65;
+      sunHex = 0xfb923c;
+      hemiIntensity = 0.68;
+      cloudCover = 0.48;
+      sunOffX = -64;
+      sunOffY = 22;
+      sunOffZ = 34;
       headlightOn = true;
     } else if (this.weather === 'MALAM') {
-      targetSky = 0x0b1120;
-      targetFog = 0x0f172a;
-      fogDensity = 0.0075;
-      sunIntensity = 0.45;
+      targetTopSky = 0x020617;
+      targetHorizonSky = 0x0f172a;
+      targetCloudHex = 0x1e293b;
+      targetFog = 0x0b1220;
+      fogDensity = 0.0066;
+      sunIntensity = 0.52;
       sunHex = 0x93c5fd;
-      hemiIntensity = 0.34;
+      hemiIntensity = 0.42;
+      cloudCover = 0.25;
+      starStrength = 1.0;
+      sunOffX = -28;
+      sunOffY = 58;
+      sunOffZ = -24;
       headlightOn = true;
     } else if (this.weather === 'MENDUNG') {
-      targetSky = 0x94a3b8;
+      targetTopSky = 0x475569;
+      targetHorizonSky = 0x94a3b8;
+      targetCloudHex = 0xcbd5e1;
       targetFog = 0x94a3b8;
-      fogDensity = 0.0062;
+      fogDensity = 0.0056;
       sunIntensity = 0.95;
       sunHex = 0xe2e8f0;
-      hemiIntensity = 0.68;
+      hemiIntensity = 0.72;
+      cloudCover = 0.85;
     } else if (this.weather === 'HUJAN') {
-      targetSky = 0x334155;
+      targetTopSky = 0x1e293b;
+      targetHorizonSky = 0x475569;
+      targetCloudHex = 0x64748b;
       targetFog = 0x475569;
-      fogDensity = 0.0082;
-      sunIntensity = 0.72 + this.lightningFlash * 2.2;
+      fogDensity = 0.0074;
+      sunIntensity = 0.75 + this.lightningFlash * 2.4;
       sunHex = this.lightningFlash > 0.2 ? 0xffffff : 0xcbd5e1;
-      hemiIntensity = 0.52;
+      hemiIntensity = 0.56;
+      cloudCover = 0.95;
       headlightOn = true;
     }
 
-    _skyColor.setHex(targetSky);
+    _skyTopColor.setHex(targetTopSky);
+    _skyColor.setHex(targetHorizonSky);
     _fogColor.setHex(targetFog);
     _sunColor.setHex(sunHex);
     (this.scene.background as THREE.Color).lerp(_skyColor, Math.min(1, dt * 2.5));
+    (this.skyDomeMat.uniforms.uTopColor.value as THREE.Color).lerp(_skyTopColor, Math.min(1, dt * 2.5));
+    (this.skyDomeMat.uniforms.uHorizonColor.value as THREE.Color).lerp(_skyColor, Math.min(1, dt * 2.5));
+    (this.skyDomeMat.uniforms.uCloudColor.value as THREE.Color).setHex(targetCloudHex);
+    (this.skyDomeMat.uniforms.uSunColor.value as THREE.Color).lerp(_sunColor, Math.min(1, dt * 4));
+    this.skyDomeMat.uniforms.uCloudCover.value = THREE.MathUtils.damp(this.skyDomeMat.uniforms.uCloudCover.value, cloudCover, 2.2, dt);
+    this.skyDomeMat.uniforms.uStarStrength.value = THREE.MathUtils.damp(this.skyDomeMat.uniforms.uStarStrength.value, starStrength, 2.2, dt);
+    this.skyDomeMat.uniforms.uTime.value += dt;
+
+    this.sunOffset.x = THREE.MathUtils.damp(this.sunOffset.x, sunOffX, 2.0, dt);
+    this.sunOffset.y = THREE.MathUtils.damp(this.sunOffset.y, sunOffY, 2.0, dt);
+    this.sunOffset.z = THREE.MathUtils.damp(this.sunOffset.z, sunOffZ, 2.0, dt);
+    (this.skyDomeMat.uniforms.uSunDir.value as THREE.Vector3).copy(this.sunOffset).normalize();
+
     const fog = this.scene.fog as THREE.FogExp2;
     fog.color.lerp(_fogColor, Math.min(1, dt * 2.5));
     fog.density = THREE.MathUtils.damp(fog.density, fogDensity, 3, dt);
@@ -1515,10 +2268,51 @@ export class GameEngine3D {
     this.sunLight.intensity = THREE.MathUtils.damp(this.sunLight.intensity, sunIntensity, 4, dt);
     this.hemiLight.intensity = THREE.MathUtils.damp(this.hemiLight.intensity, hemiIntensity, 3, dt);
 
-    this.bikeSpotLight.intensity = headlightOn && this.player.isRiding ? 4.5 : 0;
-    for (const bulb of this.lampBulbs) {
-      const mat = bulb.material as THREE.MeshStandardMaterial;
-      mat.emissiveIntensity = headlightOn ? 2.2 : 0.15;
+    // Wet asphalt mirror-sheen during HUJAN
+    const rainRoadRough = this.weather === 'HUJAN' ? 0.16 : null;
+    const targetEnv = this.weather === 'HUJAN' ? 1.85 : 1.0;
+    for (const r of this.roadMaterials) {
+      const targetR = rainRoadRough ?? r.baseRoughness;
+      r.mat.roughness = THREE.MathUtils.damp(r.mat.roughness, targetR, 3, dt);
+      r.mat.envMapIntensity = THREE.MathUtils.damp(r.mat.envMapIntensity, targetEnv, 3, dt);
+    }
+
+    // Building windows glow warmly at Senja / Malam / Hujan
+    const targetLampFactor = headlightOn ? (this.weather === 'MALAM' ? 1.0 : 0.8) : 0.0;
+    this.lampGlowFactor = THREE.MathUtils.damp(this.lampGlowFactor, targetLampFactor, 3.2, dt);
+
+    const winGlow = headlightOn ? 1.48 : 0.06;
+    for (const wMat of this.buildingWallMats) {
+      wMat.emissiveIntensity = THREE.MathUtils.damp(wMat.emissiveIntensity, winGlow, 3, dt);
+    }
+
+    this.bikeSpotLight.intensity = headlightOn && this.player.isRiding ? 5.8 : 0;
+    this.playerBikeRig.headlightBeam.visible = headlightOn && this.player.isRiding;
+
+    const lampOn = 0.12 + this.lampGlowFactor * 2.75;
+    const haloOpacity = this.lampGlowFactor * 0.34;
+    const coneOpacity = this.lampGlowFactor * 0.085;
+    for (let i = 0; i < this.lampBulbs.length; i++) {
+      const mat = this.lampBulbs[i].material as THREE.MeshStandardMaterial;
+      mat.emissiveIntensity = lampOn;
+      if (this.lampHalos[i]) {
+        const hMat = this.lampHalos[i].material as THREE.MeshBasicMaterial;
+        hMat.opacity = haloOpacity;
+      }
+      if (this.lampCones[i]) {
+        const cMat = this.lampCones[i].material as THREE.MeshBasicMaterial;
+        cMat.opacity = coneOpacity;
+      }
+    }
+
+    // All Warga House Porch Lamps & Street Cart Lights turn on warmly at night/dusk/rain
+    const wargaIntensity = 0.12 + this.lampGlowFactor * 2.4;
+    for (const wMat of this.wargaLampMats) {
+      wMat.emissiveIntensity = wargaIntensity;
+    }
+    const wargaHaloOpacity = this.lampGlowFactor * 0.28;
+    for (const wh of this.wargaLampHalos) {
+      (wh.material as THREE.MeshBasicMaterial).opacity = wargaHaloOpacity;
     }
   }
 
@@ -1577,6 +2371,12 @@ export class GameEngine3D {
     const down = this.heldKeys.has('KeyS') || this.heldKeys.has('ArrowDown') || analogDown;
     const left = this.heldKeys.has('KeyA') || this.heldKeys.has('ArrowLeft');
     const right = this.heldKeys.has('KeyD') || this.heldKeys.has('ArrowRight');
+
+    if (this.staminaDrainWarnTimer > 0) this.staminaDrainWarnTimer -= dt;
+    if (this.policeTicketCooldown > 0) this.policeTicketCooldown -= dt;
+
+    const helmet = getHelmetById(this.save.activeHelmetId);
+    const staminaRegenRate = 9.5 + helmet.staminaRegenBonus;
 
     if (this.player.isRiding) {
       const bike = getBikeById(this.save.activeBikeId);
@@ -1652,6 +2452,34 @@ export class GameEngine3D {
       this.moveWithBuildingCollisions(this.player.vx * dt, this.player.vy * dt, 16);
       this.player.bikePos = { x: this.player.x, y: this.player.y, angle: this.player.angle };
 
+      // Stamina drains slightly on high-speed/offroad/NOS riding; regenerates slowly when cruising/idle
+      if (boosting || surface === 'mud' || Math.abs(this.player.speed) > maxPxSpeed * 0.82) {
+        this.consumeStamina((boosting ? 4.8 : 2.6) * dt);
+      } else {
+        this.save.stamina = Math.min(this.save.maxStamina, this.save.stamina + staminaRegenRate * 0.6 * dt);
+      }
+
+      // Police Illegal-Racing Radar Check (Polisi Tilang Balap Liar)
+      const speedKmh = Math.round((Math.abs(this.player.speed) / (210 + stats.topSpeed * 2.35)) * stats.topSpeed * (boosting ? 1.2 : 1));
+      const nearPolice = this.policePatrol && Math.hypot(this.player.x - this.policePatrol.x, this.player.y - this.policePatrol.y) < 380;
+      const nearBoulevard = this.player.y > 1200 && this.player.y < 1460;
+      if (!this.raceState && this.policeTicketCooldown <= 0 && speedKmh > 115 && (nearBoulevard || nearPolice || speedKmh > 138)) {
+        const gainRate = nearPolice ? 42 : 22;
+        this.policeAlert = Math.min(100, this.policeAlert + gainRate * dt);
+        if (this.policeAlert >= 100) {
+          this.policeAlert = 0;
+          this.policeTicketCooldown = 14;
+          this.player.speed = 0;
+          this.player.vx = 0;
+          this.player.vy = 0;
+          soundEngine.playHorn();
+          this.callbacks.onOpenPoliceTicket(this.save.activeBikeId);
+          return;
+        }
+      } else {
+        this.policeAlert = Math.max(0, this.policeAlert - 18 * dt);
+      }
+
       if (
         this.player.airHeight <= 0.05 &&
         (surface === 'mud' || surface === 'dirt') &&
@@ -1675,6 +2503,8 @@ export class GameEngine3D {
       );
     } else {
       soundEngine.updateEngine(false, 0, 'matic', false, this.weather === 'HUJAN');
+      this.policeAlert = Math.max(0, this.policeAlert - 30 * dt);
+
       let keyX = 0;
       let keyY = 0;
       if (this.heldKeys.has('KeyW') || this.heldKeys.has('ArrowUp')) keyY -= 1;
@@ -1686,29 +2516,57 @@ export class GameEngine3D {
       const walkSpeed = 195;
 
       if (hasAnalogWalk) {
-        // Walk relative to current camera yaw when using mobile left analog
+        // GTA-style on-foot movement: single analog rotates & walks relative to current 360 camera, and camera swings behind automatically!
         const forwardAng = this.player.angle + this.camYawOffset;
         const fwdInput = -this.moveAnalog.y;
         const sideInput = this.moveAnalog.x;
         const wx = Math.cos(forwardAng) * fwdInput - Math.sin(forwardAng) * sideInput;
         const wy = Math.sin(forwardAng) * fwdInput + Math.cos(forwardAng) * sideInput;
-        const mag = Math.min(1, Math.hypot(wx, wy));
-        const normX = wx / Math.max(0.001, Math.hypot(wx, wy));
-        const normY = wy / Math.max(0.001, Math.hypot(wx, wy));
-        this.player.angle = Math.atan2(normY, normX);
+        const mag = Math.min(1, Math.hypot(this.moveAnalog.x, this.moveAnalog.y));
+        const len = Math.max(0.001, Math.hypot(wx, wy));
+        const normX = wx / len;
+        const normY = wy / len;
+
+        const targetAngle = Math.atan2(normY, normX);
+        let diff = targetAngle - this.player.angle;
+        while (diff > Math.PI) diff -= Math.PI * 2;
+        while (diff < -Math.PI) diff += Math.PI * 2;
+        this.player.angle += diff * Math.min(1, dt * 10);
+
+        // Smoothly pull 360 camera behind the direction of movement when turning with left analog
+        this.camYawOffset = THREE.MathUtils.damp(this.camYawOffset, 0, 2.4, dt);
+
         this.player.walkPhase += dt * 11 * mag;
         this.moveWithBuildingCollisions(normX * walkSpeed * mag * dt, normY * walkSpeed * mag * dt, 12);
         this.player.speed = walkSpeed * mag;
+        if (mag > 0.65) {
+          this.consumeStamina(4.2 * dt);
+        }
       } else {
         const len = Math.hypot(keyX, keyY);
         if (len > 0) {
-          keyX /= len;
-          keyY /= len;
-          this.player.angle = Math.atan2(keyY, keyX);
+          // On PC WASD, also move smoothly relative to camera yaw if mouse-orbited
+          const forwardAng = this.player.angle + this.camYawOffset;
+          const fwdInput = -keyY / len;
+          const sideInput = keyX / len;
+          const wx = Math.cos(forwardAng) * fwdInput - Math.sin(forwardAng) * sideInput;
+          const wy = Math.sin(forwardAng) * fwdInput + Math.cos(forwardAng) * sideInput;
+          const targetAngle = Math.atan2(wy, wx);
+          let diff = targetAngle - this.player.angle;
+          while (diff > Math.PI) diff -= Math.PI * 2;
+          while (diff < -Math.PI) diff += Math.PI * 2;
+          this.player.angle += diff * Math.min(1, dt * 10);
+          if (!this.mouseOrbitActive) {
+            this.camYawOffset = THREE.MathUtils.damp(this.camYawOffset, 0, 2.2, dt);
+          }
           this.player.walkPhase += dt * 11;
-          this.moveWithBuildingCollisions(keyX * walkSpeed * dt, keyY * walkSpeed * dt, 12);
+          this.moveWithBuildingCollisions(wx * walkSpeed * dt, wy * walkSpeed * dt, 12);
+          this.player.speed = walkSpeed;
+          this.consumeStamina(3.5 * dt);
+        } else {
+          this.player.speed = 0;
+          this.save.stamina = Math.min(this.save.maxStamina, this.save.stamina + staminaRegenRate * dt);
         }
-        this.player.speed = len > 0 ? walkSpeed : 0;
       }
     }
   }
@@ -1776,6 +2634,20 @@ export class GameEngine3D {
         if (t.y < t.min) t.y = t.max;
       }
     }
+
+    if (this.policePatrol) {
+      const p = this.policePatrol;
+      p.x += p.dir * 165 * dt;
+      if (p.x >= p.maxX) {
+        p.x = p.maxX;
+        p.dir = -1;
+        p.angle = Math.PI;
+      } else if (p.x <= p.minX) {
+        p.x = p.minX;
+        p.dir = 1;
+        p.angle = 0;
+      }
+    }
   }
 
   private updateEnemies(dt: number) {
@@ -1804,7 +2676,9 @@ export class GameEngine3D {
           e.state = 'ATTACK';
           e.stateTimer = 0.15;
           if (dist < 62 && this.player.invulnTimer <= 0) {
-            const dmg = this.player.isRiding ? Math.ceil(e.attackPower * 0.5) : e.attackPower;
+            const helmet = getHelmetById(this.save.activeHelmetId);
+            const baseDmg = this.player.isRiding ? Math.ceil(e.attackPower * 0.5) : e.attackPower;
+            const dmg = Math.max(2, Math.round(baseDmg * (1 - helmet.damageReduction)));
             this.save.hp = Math.max(0, this.save.hp - dmg);
             this.player.invulnTimer = 0.55;
             this.player.hitFlash = 0.22;
@@ -2015,9 +2889,15 @@ export class GameEngine3D {
     const pz = to3DZ(this.player.y);
     const py = groundHeightAt(this.player.x, this.player.y);
 
-    // Sun shadow follows player tightly
-    this.sunLight.position.set(px + 35, 62, pz + 28);
+    // Sun shadow follows player smoothly along dynamic sunOffset
+    this.sunLight.position.set(px + this.sunOffset.x, this.sunOffset.y, pz + this.sunOffset.z);
     this.sunLight.target.position.set(px, py, pz);
+
+    // Animate ocean & lake water ripples
+    if (this.waterNormalTex) {
+      this.waterNormalTex.offset.x = (this.waterNormalTex.offset.x + dt * 0.035) % 1;
+      this.waterNormalTex.offset.y = (this.waterNormalTex.offset.y + dt * 0.022) % 1;
+    }
 
     if (this.player.isRiding) {
       this.playerBikeRig.root.visible = true;
@@ -2132,6 +3012,63 @@ export class GameEngine3D {
       tr.rig.rearWheel.rotation.z -= dt * 12;
     }
 
+    // Police Patrol Bike + Siren Blink
+    if (this.policePatrol) {
+      const p = this.policePatrol;
+      p.rig.root.position.set(to3DX(p.x), groundHeightAt(p.x, p.y), to3DZ(p.y));
+      p.rig.root.rotation.y = -p.angle;
+      p.rig.frontWheel.rotation.z -= dt * 16;
+      p.rig.rearWheel.rotation.z -= dt * 16;
+      const flash = Math.sin(tNow * 4.5) > 0;
+      (p.rig.sirenRed.material as THREE.MeshStandardMaterial).emissiveIntensity = flash ? 2.4 : 0.2;
+      (p.rig.sirenBlue.material as THREE.MeshStandardMaterial).emissiveIntensity = flash ? 0.2 : 2.4;
+    }
+
+    // Keep sky dome centered on player so horizon never clips
+    this.skyDomeMesh.position.set(px, 0, pz);
+
+    // Dynamic 8-PointLight Pool: snaps seamlessly to closest street lamps & warga houses at night/dusk/rain
+    const lightPoolSize = this.dynamicPointLights.length;
+    if (this.lampGlowFactor <= 0.02) {
+      for (let k = 0; k < lightPoolSize; k++) {
+        this.dynamicPointLights[k].intensity = 0;
+      }
+    } else {
+      for (let k = 0; k < lightPoolSize; k++) {
+        this.closestLightIndices[k] = -1;
+        this.closestLightDists[k] = Infinity;
+      }
+      for (let i = 0; i < this.lightAnchors.length; i++) {
+        const a = this.lightAnchors[i];
+        const dx = a.x - px;
+        const dz = a.z - pz;
+        const distSq = dx * dx + dz * dz;
+        if (distSq > 6400) continue; // > 80m away
+        // Insert into small 8-slot sorted buffer (zero allocations)
+        let worstSlot = 0;
+        for (let k = 1; k < lightPoolSize; k++) {
+          if (this.closestLightDists[k] > this.closestLightDists[worstSlot]) {
+            worstSlot = k;
+          }
+        }
+        if (distSq < this.closestLightDists[worstSlot]) {
+          this.closestLightDists[worstSlot] = distSq;
+          this.closestLightIndices[worstSlot] = i;
+        }
+      }
+      for (let k = 0; k < lightPoolSize; k++) {
+        const pt = this.dynamicPointLights[k];
+        const idx = this.closestLightIndices[k];
+        if (idx >= 0) {
+          const anchor = this.lightAnchors[idx];
+          pt.position.set(anchor.x, anchor.y, anchor.z);
+          pt.intensity = this.lampGlowFactor * anchor.maxIntensity;
+        } else {
+          pt.intensity = 0;
+        }
+      }
+    }
+
     // Rival Racer
     if (this.raceState && this.rivalBikeRig) {
       const r = this.raceState;
@@ -2200,15 +3137,16 @@ export class GameEngine3D {
     const sy = this.camShake > 0 ? (Math.random() - 0.5) * this.camShake : 0;
 
     if (this.cameraMode === 2) {
-      // High Tactical Angled Camera (also responds to camera analog yaw)
-      const tacticalDist = 16;
+      // High Tactical Angled Camera (also responds to camera analog yaw & PC wheel zoom)
+      const tacticalDist = 16 + this.camZoomOffset;
       const yaw = Math.PI / 2 + this.camYawOffset;
-      _camTargetPos.set(px + Math.cos(yaw) * tacticalDist + sx, py + 24 + this.camPitchOffset * 8, pz + Math.sin(yaw) * tacticalDist + sy);
+      _camTargetPos.set(px + Math.cos(yaw) * tacticalDist + sx, py + 24 + this.camPitchOffset * 8 + this.camZoomOffset * 1.1, pz + Math.sin(yaw) * tacticalDist + sy);
       _camLookAt.set(px, py + 1, pz);
     } else {
-      // Smooth 3rd-Person Chase Camera behind player angle + transparent camera analog orbit
-      const backDist = this.player.isRiding ? (this.cameraMode === 1 ? 10.5 : 6.8) : 5.4;
-      const height = (this.player.isRiding ? (this.cameraMode === 1 ? 5.2 : 3.2) : 2.8) + this.camPitchOffset * 4.5;
+      // Smooth 3rd-Person Chase Camera behind player angle + transparent camera analog / mouse orbit / wheel zoom
+      const baseDist = this.player.isRiding ? (this.cameraMode === 1 ? 10.5 : 6.8) : 5.4;
+      const backDist = Math.max(3.2, baseDist + this.camZoomOffset);
+      const height = (this.player.isRiding ? (this.cameraMode === 1 ? 5.2 : 3.2) : 2.8) + this.camPitchOffset * 4.5 + this.camZoomOffset * 0.25;
       const camAng = this.player.angle + this.camYawOffset;
       _camTargetPos.set(
         px - Math.cos(camAng) * backDist + sx,
@@ -2250,12 +3188,16 @@ export class GameEngine3D {
     return best;
   }
 
-  private getNearbyFacility(): 'GARAGE' | 'WARUNG' | 'RACE' | 'CLINIC' | null {
+  private getNearbyFacility(): FacilityType | null {
     if (Math.hypot(this.player.x - 2090, this.player.y - 1140) < 120) return 'GARAGE';
     if (Math.hypot(this.player.x - 935, this.player.y - 1150) < 110) return 'WARUNG';
     if (Math.hypot(this.player.x - 520, this.player.y - 440) < 120) return 'RACE';
     if (Math.hypot(this.player.x - 3730, this.player.y - 890) < 120) return 'RACE';
+    if (Math.hypot(this.player.x - 860, this.player.y - 2940) < 120) return 'RACE';
     if (Math.hypot(this.player.x - 980, this.player.y - 1690) < 110) return 'CLINIC';
+    if (Math.hypot(this.player.x - 2460, this.player.y - 1920) < 115) return 'HELMET_SHOP';
+    if (Math.hypot(this.player.x - 1540, this.player.y - 1930) < 115) return 'HOME';
+    if (Math.hypot(this.player.x - 1550, this.player.y - 1255) < 110) return 'POLICE';
     return null;
   }
 
@@ -2312,8 +3254,11 @@ export class GameEngine3D {
     if (nearbyNpc) nearbyPrompt = `[E] Bicara dengan ${nearbyNpc.name}`;
     else if (nearbyFacility === 'GARAGE') nearbyPrompt = '[E] Masuk Bengkel Modifikasi';
     else if (nearbyFacility === 'WARUNG') nearbyPrompt = '[E] Jajan di Warung Mbah';
-    else if (nearbyFacility === 'RACE') nearbyPrompt = '[E] Daftar Balap Drag / Reli';
+    else if (nearbyFacility === 'RACE') nearbyPrompt = '[E] Daftar Balap Drag / Reli / Sawit';
     else if (nearbyFacility === 'CLINIC') nearbyPrompt = '[E] Pulihkan Darah di Puskesmas';
+    else if (nearbyFacility === 'HELMET_SHOP') nearbyPrompt = '[E] Beli & Pakai Helm di Toko Helm';
+    else if (nearbyFacility === 'HOME') nearbyPrompt = '[E] Masuk Rumah (Tidur Siang & Pulihkan Stamina)';
+    else if (nearbyFacility === 'POLICE') nearbyPrompt = '[E] Pos Polisi (Tebus Motor Sitaan)';
 
     const clueDistance = clue.pos ? Math.round(Math.hypot(clue.pos.x - this.player.x, clue.pos.y - this.player.y) / 10) : 0;
     const maxPx = 210 + stats.topSpeed * 2.35;
@@ -2347,16 +3292,20 @@ export class GameEngine3D {
     this.callbacks.onHudUpdate({
       money: this.save.money,
       racePoints: this.save.racePoints,
-      hp: this.save.hp,
+      hp: Math.round(this.save.hp),
       maxHp: this.save.maxHp,
+      stamina: Math.round(this.save.stamina),
+      maxStamina: this.save.maxStamina,
       speedKmh,
       nitro: Math.round(this.player.nitro),
+      policeAlert: Math.round(this.policeAlert),
       isRiding: this.player.isRiding,
       onOffroad: surface === 'dirt' || surface === 'grass',
       onMud: surface === 'mud',
       weather: this.weather,
       zoneName: this.getCurrentZoneName(),
       activeBike: bike,
+      activeHelmet: getHelmetById(this.save.activeHelmetId),
       computedStats: stats,
       nearbyNpc,
       nearbyPrompt,

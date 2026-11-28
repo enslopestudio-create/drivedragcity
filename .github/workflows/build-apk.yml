@@ -1,0 +1,152 @@
+name: Build Android APK
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build Fahfile APK
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout Source Code
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '21'
+
+      - name: Install Dependencies & Build Web Bundle
+        run: |
+          echo "Menginstal dependensi Node.js dan membangun bundle Vite (dist/)..."
+          if [ -f "package-lock.json" ]; then
+            npm ci
+          else
+            npm install
+          fi
+          npm run build
+
+      - name: Sync Capacitor Android Project
+        run: |
+          echo "Menyiapkan dan menyinkronkan proyek Capacitor Android..."
+          if [ ! -d "android" ]; then
+            npx cap add android
+          fi
+          npx cap sync android
+
+      - name: Setup Android SDK Environment & Licenses
+        run: |
+          echo "Menyiapkan environment Android SDK..."
+          ANDROID_HOME_DIR="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          export ANDROID_HOME="$ANDROID_HOME_DIR"
+          export ANDROID_SDK_ROOT="$ANDROID_HOME_DIR"
+          echo "ANDROID_HOME=$ANDROID_HOME" >> $GITHUB_ENV
+          echo "ANDROID_SDK_ROOT=$ANDROID_SDK_ROOT" >> $GITHUB_ENV
+
+          if [ ! -d "$ANDROID_HOME" ]; then
+            echo "::error::Direktori Android SDK tidak ditemukan di $ANDROID_HOME"
+            exit 1
+          fi
+
+          SDKMANAGER=""
+          if [ -x "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" ]; then
+            SDKMANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          else
+            SDKMANAGER=$(find "$ANDROID_HOME/cmdline-tools" -maxdepth 3 -name "sdkmanager" -type f 2>/dev/null | head -n 1 || true)
+          fi
+
+          if [ -n "$SDKMANAGER" ]; then
+            yes | "$SDKMANAGER" --licenses > /dev/null 2>&1 || true
+            "$SDKMANAGER" "platforms;android-36" "build-tools;36.0.0" "platform-tools"
+          else
+            echo "::warning::sdkmanager tidak ditemukan; mengandalkan Gradle sdkDownload."
+          fi
+
+      - name: Verify Gradle Wrapper & Signing Readiness
+        run: |
+          if [ -f "android/gradlew" ]; then
+            chmod +x android/gradlew
+            echo "Izin eksekusi diberikan pada android/gradlew"
+          else
+            echo "::error::File android/gradlew tidak ditemukan."
+            exit 1
+          fi
+          echo "Mode debug menggunakan debug signing bawaan Android Gradle Plugin (~/.android/debug.keystore); tidak memerlukan .env atau secret tambahan."
+
+      - name: Build Debug APK with Gradle
+        working-directory: android
+        run: |
+          echo "Memulai proses kompilasi APK dengan Gradle Wrapper..."
+          ./gradlew :app:assembleDebug \
+            --no-daemon \
+            --no-configuration-cache \
+            --stacktrace \
+            -Pandroid.builder.sdkDownload=true
+
+      - name: Collect APK Files
+        run: |
+          echo "Mengumpulkan file APK hasil build..."
+          mkdir -p build-apks
+
+          while IFS= read -r -d '' apk_file; do
+            rel_name="${apk_file#android/app/build/outputs/apk/}"
+            safe_name="${rel_name//\//-}"
+            cp -v "$apk_file" "build-apks/${safe_name}"
+          done < <(find android/app/build/outputs/apk -name "*.apk" -type f -print0)
+
+          APK_COUNT=$(find build-apks -maxdepth 1 -type f -name "*.apk" | wc -l)
+
+          if [ "$APK_COUNT" -eq 0 ]; then
+            echo "::error::Tidak ada file APK yang ditemukan setelah :app:assembleDebug!"
+            exit 1
+          fi
+
+          echo "Ditemukan $APK_COUNT file APK:"
+          ls -lh build-apks/
+
+      - name: Upload APK Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: fahfile-debug-apk
+          path: build-apks/*.apk
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Print Build Diagnostics on Failure
+        if: failure()
+        run: |
+          echo "=============================================="
+          echo "BUILD GAGAL - DETAIL DIAGNOSTIK"
+          echo "=============================================="
+          echo "Versi Node & npm:"
+          node -v || true
+          npm -v || true
+          echo "----------------------------------------------"
+          echo "Versi Java:"
+          java -version 2>&1 || true
+          echo "----------------------------------------------"
+          echo "Versi Gradle:"
+          if [ -x "android/gradlew" ]; then
+            (cd android && ./gradlew --version) || true
+          fi
+          echo "----------------------------------------------"
+          echo "Komponen Android SDK terpasang:"
+          ls -la "${ANDROID_HOME}/platforms" "${ANDROID_HOME}/build-tools" 2>/dev/null || true
+          echo "----------------------------------------------"
+          echo "Daftar File Root & android/app/:"
+          ls -la
+          ls -la android/ || true
+          ls -la android/app/ || true
+          echo "=============================================="

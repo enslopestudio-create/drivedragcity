@@ -22,6 +22,7 @@ class SoundEngine {
     autoWeather: true,
     manualWeather: 'CERAH',
     particleDensity: 'HIGH',
+    graphicsQuality: 'HD',
     showTouchControls: true,
   };
 

@@ -3,14 +3,31 @@ import { GameSettings, SaveState } from '../types';
 const SAVE_KEY = 'drag_drive_city_save_v1';
 const SETTINGS_KEY = 'drag_drive_city_settings_v1';
 
+function detectTouchDeviceDefault(): boolean {
+  if (typeof window === 'undefined') return false;
+  return (
+    'ontouchstart' in window ||
+    navigator.maxTouchPoints > 0 ||
+    window.matchMedia?.('(pointer: coarse)').matches === true
+  );
+}
+
 export function createInitialSaveState(): SaveState {
   return {
     money: 250000,
     racePoints: 0,
     hp: 100,
     maxHp: 100,
+    stamina: 100,
+    maxStamina: 100,
     ownedBikeIds: ['mio_m3'],
+    impoundedBikeIds: [],
     activeBikeId: 'mio_m3',
+    ownedHelmetIds: ['helmet_std'],
+    activeHelmetId: 'helmet_std',
+    plateText: 'B 4646 DDC',
+    plateStyle: 'black',
+    bikeStickers: {},
     bikeUpgrades: {},
     completedMainQuests: [],
     completedSideQuests: [],
@@ -36,7 +53,15 @@ export function loadSaveState(): SaveState {
     return {
       ...base,
       ...parsed,
+      stamina: parsed.stamina ?? base.stamina,
+      maxStamina: parsed.maxStamina ?? base.maxStamina,
       ownedBikeIds: parsed.ownedBikeIds?.length ? parsed.ownedBikeIds : base.ownedBikeIds,
+      impoundedBikeIds: parsed.impoundedBikeIds ?? [],
+      ownedHelmetIds: parsed.ownedHelmetIds?.length ? parsed.ownedHelmetIds : base.ownedHelmetIds,
+      activeHelmetId: parsed.activeHelmetId ?? base.activeHelmetId,
+      plateText: parsed.plateText ?? base.plateText,
+      plateStyle: parsed.plateStyle ?? base.plateStyle,
+      bikeStickers: parsed.bikeStickers ?? {},
       bikeUpgrades: parsed.bikeUpgrades ?? {},
       completedMainQuests: parsed.completedMainQuests ?? [],
       completedSideQuests: parsed.completedSideQuests ?? [],
@@ -67,6 +92,8 @@ export function clearSaveState(): SaveState {
 }
 
 export function loadSettings(): GameSettings {
+  const defaultTouch = detectTouchDeviceDefault();
+  const defaultQuality = defaultTouch ? 'HD' : 'ULTRA';
   try {
     const raw = localStorage.getItem(SETTINGS_KEY);
     if (!raw) {
@@ -78,7 +105,8 @@ export function loadSettings(): GameSettings {
         autoWeather: true,
         manualWeather: 'CERAH',
         particleDensity: 'HIGH',
-        showTouchControls: true,
+        graphicsQuality: defaultQuality,
+        showTouchControls: defaultTouch,
       };
     }
     return {
@@ -89,7 +117,8 @@ export function loadSettings(): GameSettings {
       autoWeather: true,
       manualWeather: 'CERAH',
       particleDensity: 'HIGH',
-      showTouchControls: true,
+      graphicsQuality: defaultQuality,
+      showTouchControls: defaultTouch,
       ...JSON.parse(raw),
     };
   } catch {
@@ -101,7 +130,8 @@ export function loadSettings(): GameSettings {
       autoWeather: true,
       manualWeather: 'CERAH',
       particleDensity: 'HIGH',
-      showTouchControls: true,
+      graphicsQuality: defaultQuality,
+      showTouchControls: defaultTouch,
     };
   }
 }
